@@ -85,6 +85,12 @@ are then carried out by Home Assistant directly, without asking the
 HyperNoesis conversation agent. Speech to text and text to speech still use
 HyperNoesis.
 
+Such commands are also the fastest: you hear the answer about two seconds
+after you stop speaking. Home Assistant recognises a device by its name or an
+alias, so give your devices the names you say ("φώτα της κουζίνας", "bedroom
+light"). A question, or a command in other words, goes to the conversation
+agent and takes a few seconds longer.
+
 If you delete or rename this assistant, it is not created again. To make a new
 one, add an assistant in **Settings → Voice assistants** and choose HyperNoesis
 for speech to text, conversation agent and text to speech.
@@ -95,6 +101,11 @@ The assistant can see and control only the devices you expose to Assist. Go to
 **Settings → Voice assistants → Expose** and choose them there. Expose only
 what you want to control by voice: each exposed device is sent with every
 command, as described above.
+
+Doors, garage doors, gates and locks need care. Home Assistant's own commands
+act on every exposed device, so "open the garage door" opens an exposed garage
+door. Expose them only if you want to open them by voice. The HyperNoesis
+conversation agent never puts one kind of device in place of another.
 
 Aliases help: a device with the alias "φως κουζίνας" is understood by that name
 too. The names of exposed devices, and of the areas and floors they are in, are
