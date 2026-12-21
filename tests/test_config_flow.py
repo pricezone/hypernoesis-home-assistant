@@ -4,6 +4,7 @@
 # see NOTICE).
 
 from typing import Any
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from aiohttp import ClientError
@@ -14,16 +15,22 @@ from pytest_homeassistant_custom_component.typing import ClientSessionGenerator
 
 from custom_components.hypernoesis.const import (
     CLIENT_ID,
+    CONF_AREA_HOMES,
     CONF_BASE_URL,
     CONF_INSTRUCTIONS,
+    CONF_RELAY_STOPPED,
+    CONF_REMOTE_CONTROL,
     CONF_VOICE,
     DOMAIN,
     OAUTH_RESOURCE,
+    REMOTE_API_ID,
 )
+from custom_components.hypernoesis.remote import async_enable_remote_api
 from homeassistant.config_entries import SOURCE_USER, ConfigFlowResult
 from homeassistant.const import CONF_LLM_HASS_API
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.helpers import area_registry as ar
 from homeassistant.setup import async_setup_component
 
 from .conftest import AUTHORIZE_URL, BASE_URL, ME, TOKEN_URL, USER_ID, calls
@@ -331,8 +338,15 @@ async def test_options(hass: HomeAssistant, setup_integration: MockConfigEntry) 
     result = await hass.config_entries.options.async_init(setup_integration.entry_id)
     assert result["type"] is FlowResultType.FORM
     fields = {str(key): key for key in result["data_schema"].schema}
-    assert set(fields) == {CONF_LLM_HASS_API, CONF_INSTRUCTIONS, CONF_VOICE}
+    assert set(fields) == {
+        CONF_LLM_HASS_API,
+        CONF_INSTRUCTIONS,
+        CONF_VOICE,
+        CONF_REMOTE_CONTROL,
+    }
     assert fields[CONF_LLM_HASS_API].description == {"suggested_value": ["assist"]}
+    # Off by default.
+    assert fields[CONF_REMOTE_CONTROL].default() is False
 
     result = await hass.config_entries.options.async_configure(
         result["flow_id"],
@@ -347,6 +361,7 @@ async def test_options(hass: HomeAssistant, setup_integration: MockConfigEntry) 
         CONF_LLM_HASS_API: ["assist"],
         CONF_INSTRUCTIONS: "Be brief.",
         CONF_VOICE: "voice-2",
+        CONF_REMOTE_CONTROL: False,
     }
 
 
@@ -357,7 +372,10 @@ async def test_options_no_device_control(
     result = await hass.config_entries.options.async_init(setup_integration.entry_id)
     result = await hass.config_entries.options.async_configure(result["flow_id"], {})
     assert result["type"] is FlowResultType.CREATE_ENTRY
-    assert setup_integration.options == {CONF_LLM_HASS_API: []}
+    assert setup_integration.options == {
+        CONF_LLM_HASS_API: [],
+        CONF_REMOTE_CONTROL: False,
+    }
 
 
 @pytest.mark.parametrize(
@@ -380,4 +398,120 @@ async def test_options_keep_voice_when_not_loaded(
         CONF_LLM_HASS_API: [],
         CONF_INSTRUCTIONS: "Be brief.",
         CONF_VOICE: "voice-2",
+        CONF_REMOTE_CONTROL: False,
     }
+
+
+@pytest.fixture
+def no_relay() -> Any:
+    """Keep the entry from connecting to the real relay after a reload."""
+    with patch("custom_components.hypernoesis.HyperNoesisRelay.async_start"):
+        yield
+
+
+async def test_options_remote_control_homes(
+    hass: HomeAssistant, setup_integration: MockConfigEntry, no_relay: None
+) -> None:
+    """Turning on control from /voice asks for the home of each room."""
+    areas = ar.async_get(hass)
+    kitchen = areas.async_create("Kitchen")
+    garage = areas.async_create("Garage")
+    attic = areas.async_create("Attic")
+
+    result = await hass.config_entries.options.async_init(setup_integration.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_LLM_HASS_API: ["assist"], CONF_REMOTE_CONTROL: True}
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "homes"
+    fields = {str(key): key for key in result["data_schema"].schema}
+    assert list(fields) == ["Attic", "Garage", "Kitchen"]
+    assert fields["Garage"].default() == "Home"
+
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"Attic": "Home", "Garage": " Εξοχικό ", "Kitchen": " "}
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert setup_integration.options == {
+        CONF_LLM_HASS_API: ["assist"],
+        CONF_REMOTE_CONTROL: True,
+        CONF_AREA_HOMES: {attic.id: "Home", garage.id: "Εξοχικό", kitchen.id: "Home"},
+    }
+
+    # The saved names are shown the next time; Greek homes are "Σπίτι".
+    hass.config.language = "el"
+    result = await hass.config_entries.options.async_init(setup_integration.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_REMOTE_CONTROL: True}
+    )
+    fields = {str(key): key for key in result["data_schema"].schema}
+    assert fields["Garage"].default() == "Εξοχικό"
+    areas.async_create("Cellar")
+    result = await hass.config_entries.options.async_init(setup_integration.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_REMOTE_CONTROL: True}
+    )
+    fields = {str(key): key for key in result["data_schema"].schema}
+    assert fields["Cellar"].default() == "Σπίτι"
+
+
+@pytest.mark.parametrize(
+    "entry_options",
+    [
+        {
+            CONF_LLM_HASS_API: ["assist"],
+            CONF_REMOTE_CONTROL: True,
+            CONF_AREA_HOMES: {"garage": "Εξοχικό"},
+            CONF_RELAY_STOPPED: "relay_replaced",
+        }
+    ],
+)
+async def test_options_remote_control_off(
+    hass: HomeAssistant, setup_integration: MockConfigEntry, no_relay: None
+) -> None:
+    """Turning it off skips the homes and keeps their names for later."""
+    ar.async_get(hass).async_create("Garage")
+
+    result = await hass.config_entries.options.async_init(setup_integration.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_LLM_HASS_API: ["assist"], CONF_REMOTE_CONTROL: False}
+    )
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    # Saving clears a stop by the relay.
+    assert setup_integration.options == {
+        CONF_LLM_HASS_API: ["assist"],
+        CONF_REMOTE_CONTROL: False,
+        CONF_AREA_HOMES: {"garage": "Εξοχικό"},
+    }
+
+
+async def test_options_remote_control_without_rooms(
+    hass: HomeAssistant, setup_integration: MockConfigEntry, no_relay: None
+) -> None:
+    """Without rooms there is no home to name."""
+    result = await hass.config_entries.options.async_init(setup_integration.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_REMOTE_CONTROL: True}
+    )
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert setup_integration.options == {
+        CONF_LLM_HASS_API: [],
+        CONF_REMOTE_CONTROL: True,
+    }
+
+
+async def test_options_hide_the_remote_api(
+    hass: HomeAssistant, setup_integration: MockConfigEntry
+) -> None:
+    """The API of control from /voice is not offered to this agent."""
+    async_enable_remote_api(hass, "another-entry", {})
+
+    result = await hass.config_entries.options.async_init(setup_integration.entry_id)
+
+    fields = {str(key): key for key in result["data_schema"].schema}
+    selector = result["data_schema"].schema[fields[CONF_LLM_HASS_API]]
+    offered = [option["value"] for option in selector.config["options"]]
+    assert "assist" in offered
+    assert REMOTE_API_ID not in offered

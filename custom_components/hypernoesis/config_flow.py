@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 import logging
+from operator import attrgetter
 from typing import Any, override
 
 import voluptuous as vol
@@ -17,25 +18,30 @@ from homeassistant.config_entries import (
 from homeassistant.const import CONF_LLM_HASS_API
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import AbortFlow
-from homeassistant.helpers import config_entry_oauth2_flow, llm
+from homeassistant.helpers import area_registry as ar, config_entry_oauth2_flow, llm
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.selector import (
+    BooleanSelector,
     SelectOptionDict,
     SelectSelector,
     SelectSelectorConfig,
     SelectSelectorMode,
     TemplateSelector,
+    TextSelector,
 )
 
 from .api import HyperNoesisAuthError, HyperNoesisClient, HyperNoesisError
 from .const import (
+    CONF_AREA_HOMES,
     CONF_BASE_URL,
     CONF_INSTRUCTIONS,
+    CONF_REMOTE_CONTROL,
     CONF_VOICE,
     DEFAULT_BASE_URL,
     DEFAULT_LLM_HASS_API,
     DOMAIN,
     LOGGER,
+    REMOTE_API_ID,
 )
 from .oauth import (
     HyperNoesisImplementation,
@@ -43,6 +49,7 @@ from .oauth import (
     base_url_from_environment,
     base_url_host,
 )
+from .remote import default_home_name
 
 
 class HyperNoesisFlowHandler(
@@ -151,7 +158,9 @@ class HyperNoesisFlowHandler(
 
 
 class HyperNoesisOptionsFlow(OptionsFlowWithReload):
-    """Choose device control, extra instructions and the voice."""
+    """Choose device control, extra instructions, the voice and /voice control."""
+
+    _options: dict[str, Any]
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
@@ -168,9 +177,17 @@ class HyperNoesisOptionsFlow(OptionsFlowWithReload):
             # Without the list of voices the field is not shown: keep the voice.
             if not voices and (voice := self.config_entry.options.get(CONF_VOICE)):
                 user_input[CONF_VOICE] = voice
-            return self.async_create_entry(data=user_input)
+            self._options = user_input
+            if user_input.get(CONF_REMOTE_CONTROL) and self._areas():
+                return await self.async_step_homes()
+            return self._async_finish()
 
-        apis = {api.id: api.name for api in llm.async_get_apis(self.hass)}
+        # Control from /voice has its own option, not one for this agent.
+        apis = {
+            api.id: api.name
+            for api in llm.async_get_apis(self.hass)
+            if api.id != REMOTE_API_ID
+        }
         options = dict(self.config_entry.options)
         options[CONF_LLM_HASS_API] = [
             api_id
@@ -189,6 +206,7 @@ class HyperNoesisOptionsFlow(OptionsFlowWithReload):
                 )
             ),
             vol.Optional(CONF_INSTRUCTIONS): TemplateSelector(),
+            vol.Optional(CONF_REMOTE_CONTROL, default=False): BooleanSelector(),
         }
         if voices:
             schema[vol.Optional(CONF_VOICE)] = SelectSelector(
@@ -207,3 +225,47 @@ class HyperNoesisOptionsFlow(OptionsFlowWithReload):
                 vol.Schema(schema), options
             ),
         )
+
+    async def async_step_homes(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Name the home of each room, for devices in more than one home."""
+        areas = self._areas()
+        saved: Mapping[str, str] = self.config_entry.options.get(CONF_AREA_HOMES, {})
+        default = default_home_name(self.hass.config.language)
+        if user_input is not None:
+            self._options[CONF_AREA_HOMES] = {
+                area.id: str(user_input.get(area.name) or "").strip() or default
+                for area in areas
+            }
+            return self._async_finish()
+
+        # The fields are named after the rooms, so the form needs no labels.
+        return self.async_show_form(
+            step_id="homes",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        area.name, default=saved.get(area.id, default)
+                    ): TextSelector()
+                    for area in areas
+                }
+            ),
+        )
+
+    def _areas(self) -> list[ar.AreaEntry]:
+        """Return the rooms of this Home Assistant by name."""
+        return sorted(
+            ar.async_get(self.hass).async_list_areas(), key=attrgetter("name")
+        )
+
+    def _async_finish(self) -> ConfigFlowResult:
+        """Save the options; the home names stay when the step was skipped.
+
+        Saving also clears a stop by the relay, so the home connects again.
+        """
+        if CONF_AREA_HOMES not in self._options and (
+            homes := self.config_entry.options.get(CONF_AREA_HOMES)
+        ):
+            self._options[CONF_AREA_HOMES] = homes
+        return self.async_create_entry(data=self._options)
