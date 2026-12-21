@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Install the test environment for one Home Assistant version into the active
+# virtual environment (uv pip uses $VIRTUAL_ENV).
+#
+#   script/install-test-env min      HOME_ASSISTANT_MIN with PHACC_MIN
+#   script/install-test-env latest   HOME_ASSISTANT_VERSION with PHACC_VERSION
+#
+# The versions come from versions.env. The test plugin pins the Home Assistant
+# of its own release, so the pins of the chosen Home Assistant override it.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+# shellcheck source=/dev/null
+source versions.env
+
+case "${1:-}" in
+  min) ha="$HOME_ASSISTANT_MIN" phacc="$PHACC_MIN" ;;
+  latest) ha="$HOME_ASSISTANT_VERSION" phacc="$PHACC_VERSION" ;;
+  *) echo "usage: $0 min|latest" >&2; exit 2 ;;
+esac
+
+python="${VIRTUAL_ENV:?activate a virtual environment first}/bin/python"
+
+uv pip install "homeassistant==$ha"
+constraints="$("$python" -c 'import importlib.util, pathlib; print(pathlib.Path(importlib.util.find_spec("homeassistant").origin).parent / "package_constraints.txt")')"
+overrides="$(mktemp)"
+trap 'rm -f "$overrides"' EXIT
+{
+  echo "homeassistant==$ha"
+  grep -E '^[A-Za-z0-9_.-]+(\[[^]]*\])?==' "$constraints"
+} > "$overrides"
+uv pip install "pytest-homeassistant-custom-component==$phacc" --override "$overrides"
+# shellcheck disable=SC2046
+uv pip install --override "$overrides" $("$python" script/test_requirements.py) "ruff==$RUFF_VERSION"
