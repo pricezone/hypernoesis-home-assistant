@@ -24,12 +24,14 @@ HyperNoesis to make the answer:
 - the audio of your command,
 - the text of your command and of the conversation so far,
 - the names and states of the devices you expose to Assist, and the names of
-  your areas and floors,
+  the areas and floors they are in,
 - any extra instructions you write in the options,
 - the text of each answer, to read it aloud.
 
-They are not stored. HyperNoesis keeps only the amounts of use (for example,
-how many requests and how much audio), for billing.
+HyperNoesis does not store them. The AI and voice providers that HyperNoesis
+uses process them under their own terms. HyperNoesis keeps only the amounts of
+use (for example, how many requests and how much audio), for billing. See the
+[privacy policy](https://www.hypernoesis.ai/legal/privacy).
 
 Nothing is sent while nobody is talking to the assistant, except a small check
 when Home Assistant starts and once a day. It keeps the connection to your
@@ -42,7 +44,7 @@ account and add credits at [www.hypernoesis.ai](https://www.hypernoesis.ai).
 
 ## Requirements
 
-- Home Assistant 2026.8 or newer.
+- Home Assistant 2026.8.3 or newer.
 - [HACS](https://hacs.xyz).
 - A HyperNoesis account.
 
@@ -95,8 +97,8 @@ what you want to control by voice: each exposed device is sent with every
 command, as described above.
 
 Aliases help: a device with the alias "φως κουζίνας" is understood by that name
-too. Names of exposed devices, areas and floors are also used to recognise
-speech better.
+too. The names of exposed devices, and of the areas and floors they are in, are
+also used to recognise speech better.
 
 ## Options
 
@@ -137,7 +139,7 @@ used today**. They update once a day.
 
 1. Go to **Settings → Devices & services → HyperNoesis Voice**, open the menu
    (⋮) and choose **Delete**. This deletes the connection to your account from
-   Home Assistant.
+   Home Assistant and asks HyperNoesis to end that sign-in.
 2. If you want, delete the **HyperNoesis** assistant in **Settings → Voice
    assistants**. Choose another preferred assistant first if it was preferred.
 3. In HACS, open **HyperNoesis Voice** and choose **Remove**, then restart Home
@@ -159,8 +161,10 @@ the integration:
 HYPERNOESIS_BASE_URL=https://test.example.com
 ```
 
-The base URL is stored in the config entry when it differs from the default,
-so reauth uses the same server. The OAuth `resource` stays
+The address must use `https`, except for `localhost` and `127.0.0.1`. The base
+URL is stored in the config entry when it differs from the default, so reauth
+uses the same server. The entry's title then shows the host, and Home Assistant
+logs a warning once at startup. The OAuth `resource` stays
 `https://www.hypernoesis.ai/api/v1/assist`.
 
 ### Tests

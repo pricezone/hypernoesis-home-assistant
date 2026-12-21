@@ -15,4 +15,5 @@ First beta.
 - Streaming answers: speech starts after the first sentence.
 - Two diagnostic sensors: credits left and credits used today.
 - A repair issue when the credits run out.
+- Removing the integration ends its sign-in on HyperNoesis.
 - Greek and English translations.
