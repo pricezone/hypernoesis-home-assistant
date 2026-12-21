@@ -1,0 +1,25 @@
+HyperNoesis Voice for Home Assistant
+Copyright 2026 The HyperNoesis Voice authors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It includes code adapted from Home Assistant
+(https://github.com/home-assistant/core), copyright the Home Assistant
+authors, also licensed under the Apache License, Version 2.0. The adapted
+parts were changed to fit this integration:
+
+- custom_components/hypernoesis/conversation.py: the loop that streams an
+  answer into the chat log and runs the tools it calls, after the OpenAI
+  Conversation integration.
+- custom_components/hypernoesis/chat.py: the conversion of tool parameters to
+  JSON Schema with the custom serializer of the LLM API, after the OpenAI
+  Conversation integration.
+- custom_components/hypernoesis/pipeline.py: creating an Assist pipeline and
+  then setting its conversation agent, after Home Assistant Cloud.
+- tests/test_config_flow.py: following the OAuth sign-in through the external
+  callback, after the tests of Home Assistant's OAuth integrations.
+
+The tests use pytest-homeassistant-custom-component
+(https://github.com/MatthewFlamm/pytest-homeassistant-custom-component),
+licensed under the MIT License. It is installed for testing and not included
+here.
