@@ -12,7 +12,8 @@ from pytest_homeassistant_custom_component.test_util.aiohttp import (
 from yarl import URL
 
 from custom_components.hypernoesis.const import CONF_VOICE, DOMAIN
-from custom_components.hypernoesis.tts import HyperNoesisTextToSpeechEntity
+from custom_components.hypernoesis.tts import HyperNoesisTextToSpeechEntity, _group
+from homeassistant.components import tts
 from homeassistant.components.tts import TTSAudioRequest, Voice
 from homeassistant.components.tts.const import DATA_COMPONENT
 from homeassistant.core import HomeAssistant
@@ -107,7 +108,7 @@ def speak_server(aioclient_mock: AiohttpClientMocker) -> SpeakServer:
 
 
 def _entity(hass: HomeAssistant) -> HyperNoesisTextToSpeechEntity:
-    entity = hass.data[DATA_COMPONENT].get_entity("tts.hypernoesis")
+    entity = hass.data[DATA_COMPONENT].get_entity("tts.hypernoesis_text_to_speech")
     assert isinstance(entity, HyperNoesisTextToSpeechEntity)
     return entity
 
@@ -138,6 +139,44 @@ async def test_voices(hass: HomeAssistant) -> None:
 async def test_voice_option(hass: HomeAssistant) -> None:
     """The voice chosen in the options is the default."""
     assert _entity(hass).default_options == {CONF_VOICE: "voice-2"}
+
+
+@pytest.mark.parametrize("entry_options", [{CONF_VOICE: "voice-gone"}])
+@pytest.mark.usefixtures("setup_integration")
+async def test_voice_option_gone(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A chosen voice the server no longer offers falls back to the first."""
+    assert _entity(hass).default_options == {CONF_VOICE: "voice-1"}
+    # The entity is set up by the fixture, before the test itself.
+    messages = [record.getMessage() for record in caplog.get_records("setup")]
+    assert any("no longer offered" in message for message in messages)
+
+
+def test_group_counts_utf16() -> None:
+    """Pieces stay within the limit in UTF-16 code units."""
+    assert _group(["😀😀.", "😀."], max_chars=9) == ["😀😀. 😀."]
+    assert _group(["😀😀.", "😀."], max_chars=8) == ["😀😀.", "😀."]
+
+
+@pytest.mark.usefixtures("setup_integration")
+async def test_stream_message_fails(
+    hass: HomeAssistant, speak_server: SpeakServer
+) -> None:
+    """A failing text stream ends the speech after what was complete."""
+
+    async def message() -> AsyncGenerator[str]:
+        yield "Hello there. "
+        await asyncio.sleep(0)
+        raise ValueError("broken")
+
+    response = await _entity(hass).async_stream_tts_audio(
+        TTSAudioRequest(language="en", options={}, message_gen=message())
+    )
+
+    async with asyncio.timeout(5):
+        audio = await _collect(response.data_gen)
+    assert audio == _audio("Hello there.")
 
 
 @pytest.mark.usefixtures("setup_integration")
@@ -274,3 +313,24 @@ async def test_provider_failure(hass: HomeAssistant, speak_server: SpeakServer) 
 
     assert err.value.translation_key == "cannot_connect"
     assert not hass.config_entries.flow.async_progress_by_handler(DOMAIN)
+
+
+@pytest.mark.usefixtures("setup_integration")
+async def test_through_home_assistant(
+    hass: HomeAssistant, speak_server: SpeakServer
+) -> None:
+    """Home Assistant's own speech code gets audio from the entity."""
+    stream = tts.async_create_stream(hass, _entity(hass).entity_id, "en", {})
+    stream.async_set_message("Hello there. How are you?")
+
+    audio = b"".join([chunk async for chunk in stream.async_stream_result()])
+
+    assert audio.startswith(_id3())
+    assert speak_server.texts
+
+    stream = tts.async_create_stream(hass, _entity(hass).entity_id, "el", {})
+    stream.async_set_message_stream(_message("Γεια σου! ", "Τι κάνεις;"))
+
+    audio = b"".join([chunk async for chunk in stream.async_stream_result()])
+
+    assert audio == _audio("Γεια σου!") + _frame_for("Τι κάνεις;")

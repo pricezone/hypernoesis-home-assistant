@@ -4,6 +4,7 @@
 # (Apache-2.0, see NOTICE).
 
 from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from typing import TYPE_CHECKING, Any, Literal, override
 
 from homeassistant.components import conversation
@@ -13,7 +14,7 @@ from homeassistant.helpers import llm
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .api import HyperNoesisError
-from .chat import build_request
+from .chat import MAX_TOOL_CALLS, build_request
 from .const import CONF_INSTRUCTIONS, DEFAULT_LLM_HASS_API, DOMAIN
 from .entity import HyperNoesisEntity
 from .messages import TOO_MANY_STEPS, UNAVAILABLE, reply, reply_for_error
@@ -46,6 +47,8 @@ class HyperNoesisConversationEntity(
 ):
     """Answer with HyperNoesis and control devices through Home Assistant."""
 
+    # Named after the device: "HyperNoesis".
+    _attr_name = None
     _attr_supports_streaming = True
 
     def __init__(self, entry: HyperNoesisConfigEntry) -> None:
@@ -109,12 +112,21 @@ class HyperNoesisConversationEntity(
             ]:
                 """Stream the answer; an error becomes a spoken reply."""
                 nonlocal failed
+                tool_calls = 0
                 yield {"role": "assistant"}
                 try:
-                    async for event in self.client.converse(
-                        build_request(chat_log, language)
-                    ):
-                        if delta := _event_to_delta(event, chat_log.llm_api):
+                    async with aclosing(
+                        self.client.converse(build_request(chat_log, language))
+                    ) as events:
+                        async for event in events:
+                            delta = _event_to_delta(event, chat_log.llm_api)
+                            if delta is None:
+                                continue
+                            if "tool_calls" in delta:
+                                # The server takes no more back in one message.
+                                if tool_calls == MAX_TOOL_CALLS:
+                                    continue
+                                tool_calls += 1
                             yield delta
                 except HyperNoesisError as err:
                     failed = True
@@ -123,8 +135,16 @@ class HyperNoesisConversationEntity(
                         "content": reply_for_error(err, language),
                     }
 
+            start = len(chat_log.content)
             await self._async_add_deltas(chat_log, deltas())
-            if failed or not chat_log.unresponded_tool_results:
+            # Only an answer that called tools needs another round. A round
+            # that added nothing would send the same request again.
+            answers = [
+                content
+                for content in chat_log.content[start:]
+                if isinstance(content, conversation.AssistantContent)
+            ]
+            if failed or not answers or not answers[-1].tool_calls:
                 break
         else:
             await self._async_add_reply(chat_log, reply(TOO_MANY_STEPS, language))

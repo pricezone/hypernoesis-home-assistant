@@ -16,6 +16,7 @@ from homeassistant.config_entries import (
 )
 from homeassistant.const import CONF_LLM_HASS_API
 from homeassistant.core import callback
+from homeassistant.data_entry_flow import AbortFlow
 from homeassistant.helpers import config_entry_oauth2_flow, llm
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.selector import (
@@ -36,7 +37,12 @@ from .const import (
     DOMAIN,
     LOGGER,
 )
-from .oauth import HyperNoesisImplementation, base_url_from_environment
+from .oauth import (
+    HyperNoesisImplementation,
+    async_revoke_refresh_token,
+    base_url_from_environment,
+    base_url_host,
+)
 
 
 class HyperNoesisFlowHandler(
@@ -63,7 +69,10 @@ class HyperNoesisFlowHandler(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Send the person to HyperNoesis to sign in."""
-        self._base_url = base_url_from_environment()
+        try:
+            self._base_url = base_url_from_environment()
+        except ValueError:
+            return self.async_abort(reason="invalid_base_url")
         return await self._async_step_sign_in()
 
     async def async_step_reauth(
@@ -93,7 +102,8 @@ class HyperNoesisFlowHandler(
         """Create the entry for the account that signed in."""
         access_token: str = data["token"]["access_token"]
 
-        async def get_token() -> str:
+        async def get_token(refused: str | None) -> str:
+            # A token fresh from the sign-in has nothing to replace it.
             return access_token
 
         client = HyperNoesisClient(
@@ -107,17 +117,27 @@ class HyperNoesisFlowHandler(
             return self.async_abort(reason="cannot_connect")
 
         await self.async_set_unique_id(account.user_id)
-        if self.source == SOURCE_REAUTH:
-            self._abort_if_unique_id_mismatch(reason="wrong_account")
-            return self.async_update_reload_and_abort(
-                self._get_reauth_entry(), data_updates=data
-            )
-        self._abort_if_unique_id_configured()
+        try:
+            if self.source == SOURCE_REAUTH:
+                self._abort_if_unique_id_mismatch(reason="wrong_account")
+                return self.async_update_reload_and_abort(
+                    self._get_reauth_entry(), data_updates=data
+                )
+            self._abort_if_unique_id_configured()
+        except AbortFlow:
+            # The new sign-in is not kept, so the server can forget it.
+            if refresh_token := data["token"].get("refresh_token"):
+                await async_revoke_refresh_token(
+                    self.hass, self._base_url, refresh_token
+                )
+            raise
 
+        title = "HyperNoesis"
         if self._base_url != DEFAULT_BASE_URL:
             data[CONF_BASE_URL] = self._base_url
+            title = f"HyperNoesis ({base_url_host(self._base_url)})"
         return self.async_create_entry(
-            title="HyperNoesis",
+            title=title,
             data=data,
             options={CONF_LLM_HASS_API: DEFAULT_LLM_HASS_API},
         )
@@ -137,9 +157,17 @@ class HyperNoesisOptionsFlow(OptionsFlowWithReload):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Show the options."""
+        voices = (
+            self.config_entry.runtime_data.voices
+            if self.config_entry.state is ConfigEntryState.LOADED
+            else []
+        )
         if user_input is not None:
             # An empty choice means no device control, not the default.
             user_input.setdefault(CONF_LLM_HASS_API, [])
+            # Without the list of voices the field is not shown: keep the voice.
+            if not voices and (voice := self.config_entry.options.get(CONF_VOICE)):
+                user_input[CONF_VOICE] = voice
             return self.async_create_entry(data=user_input)
 
         apis = {api.id: api.name for api in llm.async_get_apis(self.hass)}
@@ -162,9 +190,7 @@ class HyperNoesisOptionsFlow(OptionsFlowWithReload):
             ),
             vol.Optional(CONF_INSTRUCTIONS): TemplateSelector(),
         }
-        if self.config_entry.state is ConfigEntryState.LOADED and (
-            voices := self.config_entry.runtime_data.voices
-        ):
+        if voices:
             schema[vol.Optional(CONF_VOICE)] = SelectSelector(
                 SelectSelectorConfig(
                     options=[

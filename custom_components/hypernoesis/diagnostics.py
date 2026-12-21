@@ -9,7 +9,15 @@ from homeassistant.core import HomeAssistant
 if TYPE_CHECKING:
     from . import HyperNoesisConfigEntry
 
-TO_REDACT = {"access_token", "refresh_token", "token", "unique_id", "user_id", "name"}
+TO_REDACT = {
+    "access_token",
+    "instructions",
+    "name",
+    "refresh_token",
+    "token",
+    "unique_id",
+    "user_id",
+}
 
 
 async def async_get_config_entry_diagnostics(

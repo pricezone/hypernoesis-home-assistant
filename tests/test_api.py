@@ -19,6 +19,7 @@ from custom_components.hypernoesis.api import (
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.json import json_bytes
 
 from .conftest import API_URL, BASE_URL, ME, ResponseQueue, sse
 
@@ -73,7 +74,10 @@ async def test_sse_tolerates_unknown_and_malformed() -> None:
     [
         ("error.unauthorized", 401, HyperNoesisAuthError),
         ("error.forbidden", 403, HyperNoesisAuthError),
-        (None, 401, HyperNoesisAuthError),
+        # A proxy, a firewall or the host can answer these without our code.
+        (None, 401, HyperNoesisError),
+        (None, 403, HyperNoesisError),
+        (None, 402, HyperNoesisError),
         ("error.insufficientCredits", 402, HyperNoesisNoCreditsError),
         ("error.insufficientCredits", None, HyperNoesisNoCreditsError),
         ("error.dailyLimit", 429, HyperNoesisDailyLimitError),
@@ -91,8 +95,25 @@ def test_error_from_code(
     assert type(error_from_code(code, status)) is error
 
 
-async def _token() -> str:
+async def _token(refused: str | None) -> str:
     return "secret-token"
+
+
+class Tokens:
+    """Hand out tokens and replace the one the server refused."""
+
+    def __init__(self) -> None:
+        """Initialize with the first token."""
+        self.current = "token-1"
+        self.refused: list[str] = []
+
+    async def __call__(self, refused: str | None) -> str:
+        """Return the current token, a new one after a refusal."""
+        if refused is not None:
+            self.refused.append(refused)
+            if refused == self.current:
+                self.current = f"token-{len(self.refused) + 1}"
+        return self.current
 
 
 async def test_client_requests(
@@ -163,3 +184,84 @@ async def test_converse_error_event(
     with pytest.raises(HyperNoesisNoCreditsError):
         await read()
     assert events == [{"type": "text", "text": "Hi"}]
+
+
+async def test_converse_without_done(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """An answer that stops without a done event is not complete."""
+    queue = ResponseQueue()
+    queue.add(sse({"type": "text", "text": "Half an"}, done=False))
+    aioclient_mock.post(f"{API_URL}/conversation", side_effect=queue)
+    client = HyperNoesisClient(hass, async_get_clientsession(hass), BASE_URL, _token)
+
+    async def read() -> None:
+        async for _event in client.converse({"messages": []}):
+            pass
+
+    with pytest.raises(HyperNoesisError, match="connection"):
+        await read()
+
+
+def _authorizations(aioclient_mock: AiohttpClientMocker) -> list[str]:
+    return [headers["Authorization"] for *_, headers in aioclient_mock.mock_calls]
+
+
+async def test_refused_token_replaced_once(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """A refused token is replaced and the request sent again, once."""
+    queue = ResponseQueue()
+    queue.add(b'{"code":"error.unauthorized"}', status=401)
+    queue.add(json_bytes(ME))
+    aioclient_mock.get(f"{API_URL}/me", side_effect=queue)
+    tokens = Tokens()
+    client = HyperNoesisClient(hass, async_get_clientsession(hass), BASE_URL, tokens)
+
+    account = await client.me()
+
+    assert account.user_id == "user-1"
+    assert tokens.refused == ["token-1"]
+    assert _authorizations(aioclient_mock) == ["Bearer token-1", "Bearer token-2"]
+
+
+@pytest.mark.parametrize(
+    ("body", "error"),
+    [
+        (b'{"code":"error.unauthorized"}', HyperNoesisAuthError),
+        (b"<html>Unauthorized</html>", HyperNoesisError),
+    ],
+)
+async def test_refused_twice(
+    hass: HomeAssistant,
+    aioclient_mock: AiohttpClientMocker,
+    body: bytes,
+    error: type[HyperNoesisError],
+) -> None:
+    """A second refusal is final; only our own code means a lost sign-in."""
+    queue = ResponseQueue()
+    queue.add(body, status=401)
+    queue.add(body, status=401)
+    aioclient_mock.get(f"{API_URL}/me", side_effect=queue)
+    client = HyperNoesisClient(hass, async_get_clientsession(hass), BASE_URL, Tokens())
+
+    with pytest.raises(HyperNoesisError) as err:
+        await client.me()
+
+    assert type(err.value) is error
+    assert len(aioclient_mock.mock_calls) == 2
+
+
+async def test_refused_audio_sent_again(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """Speech to text sends a new form after a refused token."""
+    queue = ResponseQueue()
+    queue.add(b'{"code":"error.unauthorized"}', status=401)
+    queue.add(b'{"text":"ok"}')
+    aioclient_mock.post(f"{API_URL}/stt", side_effect=queue)
+    client = HyperNoesisClient(hass, async_get_clientsession(hass), BASE_URL, Tokens())
+
+    assert await client.transcribe(b"\x00\x01", "el", []) == "ok"
+    first, second = queue.requests
+    assert first is not second

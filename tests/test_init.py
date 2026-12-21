@@ -13,8 +13,10 @@ from pytest_homeassistant_custom_component.common import (
 )
 from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
 
+from custom_components.hypernoesis.api import no_credits_issue_id
 from custom_components.hypernoesis.const import (
     CLIENT_ID,
+    CONF_BASE_URL,
     CONF_PIPELINE_CREATED,
     DOMAIN,
     ISSUE_NO_CREDITS,
@@ -32,14 +34,18 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.setup import async_setup_component
 
-from .conftest import API_URL, ME, TOKEN_URL, VOICES, calls
+from .conftest import (
+    API_URL,
+    BASE_URL,
+    ME,
+    NEW_TOKEN,
+    TOKEN_URL,
+    VOICES,
+    calls,
+    no_credits_issue,
+)
 
-NEW_TOKEN = {
-    "access_token": "access-2",
-    "refresh_token": "refresh-2",
-    "token_type": "Bearer",
-    "expires_in": 3600,
-}
+REVOKE_URL = f"{BASE_URL}/api/auth/oauth2/revoke"
 
 
 def _our_pipelines(hass: HomeAssistant) -> list[Any]:
@@ -74,8 +80,8 @@ async def test_pipeline_created(
     (pipeline,) = _our_pipelines(hass)
     assert pipeline.name == "HyperNoesis"
     assert pipeline.language == "en"
-    assert pipeline.stt_engine == "stt.hypernoesis"
-    assert pipeline.tts_engine == "tts.hypernoesis"
+    assert pipeline.stt_engine == "stt.hypernoesis_speech_to_text"
+    assert pipeline.tts_engine == "tts.hypernoesis_text_to_speech"
     assert pipeline.conversation_language == MATCH_ALL
     assert pipeline.prefer_local_intents is True
     assert async_get_pipeline(hass).id != pipeline.id
@@ -169,7 +175,11 @@ async def test_refresh_failure_keeps_voice_entities(
     assert hass.states.get("sensor.hypernoesis_credits_left").state == (
         STATE_UNAVAILABLE
     )
-    for entity_id in ("conversation.hypernoesis", "stt.hypernoesis", "tts.hypernoesis"):
+    for entity_id in (
+        "conversation.hypernoesis",
+        "stt.hypernoesis_speech_to_text",
+        "tts.hypernoesis_text_to_speech",
+    ):
         assert hass.states.get(entity_id).state != STATE_UNAVAILABLE
 
 
@@ -311,19 +321,105 @@ async def test_token_refresh_server_error(
 
 
 async def test_unload(hass: HomeAssistant, setup_integration: MockConfigEntry) -> None:
-    """Unloading removes the entities and the repair issue."""
-    ir.async_create_issue(
-        hass,
-        DOMAIN,
-        ISSUE_NO_CREDITS,
-        is_fixable=False,
-        severity=ir.IssueSeverity.WARNING,
-        translation_key=ISSUE_NO_CREDITS,
-    )
+    """Unloading removes the entities and only its own repair issue."""
+    for entry_id in (setup_integration.entry_id, "other-entry"):
+        ir.async_create_issue(
+            hass,
+            DOMAIN,
+            no_credits_issue_id(entry_id),
+            is_fixable=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key=ISSUE_NO_CREDITS,
+        )
 
     assert await hass.config_entries.async_unload(setup_integration.entry_id)
     await hass.async_block_till_done()
 
     assert setup_integration.state is ConfigEntryState.NOT_LOADED
-    assert ir.async_get(hass).async_get_issue(DOMAIN, ISSUE_NO_CREDITS) is None
+    issues = ir.async_get(hass)
+    assert (
+        issues.async_get_issue(DOMAIN, no_credits_issue_id(setup_integration.entry_id))
+        is None
+    )
+    assert issues.async_get_issue(DOMAIN, no_credits_issue_id("other-entry"))
     assert hass.states.get("conversation.hypernoesis").state == STATE_UNAVAILABLE
+
+
+async def test_no_credits_issue_from_account(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+    config_entry: MockConfigEntry,
+    aioclient_mock: AiohttpClientMocker,
+) -> None:
+    """The account check shows the issue at 0 credits and removes it after."""
+    aioclient_mock.get(f"{API_URL}/me", json={**ME, "credits": 0})
+    aioclient_mock.get(f"{API_URL}/voices", json=VOICES)
+    await _setup(hass, config_entry)
+    issue = no_credits_issue(hass)
+    assert issue is not None
+    assert issue.issue_id == no_credits_issue_id(config_entry.entry_id)
+
+    aioclient_mock.clear_requests()
+    _mock_token(aioclient_mock)
+    aioclient_mock.get(f"{API_URL}/me", json=ME)
+    freezer.tick(timedelta(days=1, minutes=1))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert no_credits_issue(hass) is None
+
+
+async def test_remove_revokes_sign_in(
+    hass: HomeAssistant,
+    setup_integration: MockConfigEntry,
+    aioclient_mock: AiohttpClientMocker,
+) -> None:
+    """Removing the entry asks the server to forget the sign-in."""
+    aioclient_mock.post(REVOKE_URL, status=200)
+
+    assert await hass.config_entries.async_remove(setup_integration.entry_id)
+
+    (body,) = calls(aioclient_mock, "post", REVOKE_URL)
+    assert body == {
+        "token": "refresh-1",
+        "token_type_hint": "refresh_token",
+        "client_id": CLIENT_ID,
+    }
+
+
+async def test_remove_when_revoke_fails(
+    hass: HomeAssistant,
+    setup_integration: MockConfigEntry,
+    aioclient_mock: AiohttpClientMocker,
+) -> None:
+    """A failed revoke does not stop the removal."""
+    aioclient_mock.post(REVOKE_URL, exc=ClientError())
+
+    assert await hass.config_entries.async_remove(setup_integration.entry_id)
+    assert hass.config_entries.async_get_entry(setup_integration.entry_id) is None
+
+
+async def test_other_server_warns_once(
+    hass: HomeAssistant,
+    token: dict[str, Any],
+    aioclient_mock: AiohttpClientMocker,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Another server is used for the entry and is logged once."""
+    base = "https://dev.example.com"
+    aioclient_mock.get(f"{base}/api/v1/assist/me", json=ME)
+    aioclient_mock.get(f"{base}/api/v1/assist/voices", json=VOICES)
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id="user-1",
+        data={"auth_implementation": DOMAIN, "token": token, CONF_BASE_URL: base},
+    )
+    await _setup(hass, entry)
+    await _reload(hass, entry)
+
+    assert entry.state is ConfigEntryState.LOADED
+    warnings = [
+        record
+        for record in caplog.records
+        if record.levelname == "WARNING" and "dev.example.com" in record.getMessage()
+    ]
+    assert len(warnings) == 1

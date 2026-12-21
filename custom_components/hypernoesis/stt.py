@@ -8,6 +8,7 @@ from homeassistant.components.homeassistant.exposed_entities import async_should
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import (
     area_registry as ar,
+    device_registry as dr,
     entity_registry as er,
     floor_registry as fr,
 )
@@ -16,6 +17,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from .api import HyperNoesisError
 from .const import LOGGER, SUPPORTED_LANGUAGES
 from .entity import HyperNoesisEntity
+from .text import utf16_len
 
 if TYPE_CHECKING:
     from . import HyperNoesisConfigEntry
@@ -41,6 +43,8 @@ async def async_setup_entry(
 
 class HyperNoesisSpeechToTextEntity(stt.SpeechToTextEntity, HyperNoesisEntity):
     """Turn spoken Greek or English into text with HyperNoesis."""
+
+    _attr_translation_key = "speech_to_text"
 
     @property
     @override
@@ -106,22 +110,45 @@ class HyperNoesisSpeechToTextEntity(stt.SpeechToTextEntity, HyperNoesisEntity):
 
 @callback
 def async_get_keyterms(hass: HomeAssistant) -> list[str]:
-    """Return names that help recognition: floors, areas and exposed entities."""
-    names: list[str] = []
-    for floor in fr.async_get(hass).async_list_floors():
-        names.extend((floor.name, *sorted(floor.aliases)))
-    for area in ar.async_get(hass).async_list_areas():
-        names.extend((area.name, *sorted(area.aliases)))
-    registry = er.async_get(hass)
+    """Return names that help recognition.
+
+    The names of the exposed entities and of the areas and floors they are in.
+    """
+    entities = er.async_get(hass)
+    devices = dr.async_get(hass)
+    entity_names: list[str] = []
+    area_ids: set[str] = set()
     for state in hass.states.async_all():
         if not async_should_expose(hass, conversation.DOMAIN, state.entity_id):
             continue
-        names.append(state.name)
-        if entry := registry.async_get(state.entity_id):
-            names.extend(er.async_get_entity_aliases(hass, entry))
+        entity_names.append(state.name)
+        if (entry := entities.async_get(state.entity_id)) is None:
+            continue
+        entity_names.extend(er.async_get_entity_aliases(hass, entry))
+        area_id = entry.area_id
+        if (
+            area_id is None
+            and entry.device_id
+            and (device := devices.async_get(entry.device_id))
+        ):
+            area_id = device.area_id
+        if area_id is not None:
+            area_ids.add(area_id)
+
+    areas = [
+        area for area in ar.async_get(hass).async_list_areas() if area.id in area_ids
+    ]
+    floor_ids = {area.floor_id for area in areas}
+    names: list[str] = []
+    for floor in fr.async_get(hass).async_list_floors():
+        if floor.floor_id in floor_ids:
+            names.extend((floor.name, *sorted(floor.aliases)))
+    for area in areas:
+        names.extend((area.name, *sorted(area.aliases)))
+    names.extend(entity_names)
 
     unique: dict[str, str] = {}
     for name in names:
-        if (name := name.strip()) and len(name) <= MAX_KEYTERM_CHARS:
+        if (name := name.strip()) and utf16_len(name) <= MAX_KEYTERM_CHARS:
             unique.setdefault(name.casefold(), name)
     return list(unique.values())[:MAX_KEYTERMS]

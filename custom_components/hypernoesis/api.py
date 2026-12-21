@@ -31,6 +31,13 @@ CODE_NO_CREDITS = "error.insufficientCredits"
 CODE_DAILY_LIMIT = "error.dailyLimit"
 CODE_RATE_LIMIT = "error.rateLimit"
 
+# Requests that cost credits: one that works shows the credits are back.
+PAID_PATHS = frozenset({"/conversation", "/stt", "/tts"})
+
+# Returns a valid access token. Given the token the server just refused, it
+# replaces that token first.
+type TokenGetter = Callable[[str | None], Awaitable[str]]
+
 
 class HyperNoesisError(Exception):
     """A request to HyperNoesis failed."""
@@ -76,14 +83,20 @@ class Voice:
     name: str
 
 
+def no_credits_issue_id(entry_id: str) -> str:
+    """Return the id of the no-credits repair issue of a config entry."""
+    return f"{ISSUE_NO_CREDITS}_{entry_id}"
+
+
 def error_from_code(code: str | None, status: int | None = None) -> HyperNoesisError:
-    """Return the typed error for an error code or HTTP status."""
-    if status in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN) or code in (
-        CODE_UNAUTHORIZED,
-        CODE_FORBIDDEN,
-    ):
+    """Return the typed error for an error code or HTTP status.
+
+    Only the codes of our server mean a lost sign-in or no credits. A bare
+    401, 402 or 403 can come from a proxy or a firewall in between.
+    """
+    if code in (CODE_UNAUTHORIZED, CODE_FORBIDDEN):
         return HyperNoesisAuthError(code)
-    if status == HTTPStatus.PAYMENT_REQUIRED or code == CODE_NO_CREDITS:
+    if code == CODE_NO_CREDITS:
         return HyperNoesisNoCreditsError(code)
     if code == CODE_DAILY_LIMIT:
         return HyperNoesisDailyLimitError(code)
@@ -139,7 +152,7 @@ class HyperNoesisClient:
         hass: HomeAssistant,
         session: ClientSession,
         base_url: str,
-        get_token: Callable[[], Awaitable[str]],
+        get_token: TokenGetter,
         entry: ConfigEntry | None = None,
     ) -> None:
         """Initialize the client.
@@ -169,6 +182,8 @@ class HyperNoesisClient:
             raise HyperNoesisError("invalid_response") from err
         if account.credits > 0:
             self._async_delete_no_credits_issue()
+        else:
+            self._async_create_no_credits_issue()
         return account
 
     async def voices(self) -> list[Voice]:
@@ -186,11 +201,13 @@ class HyperNoesisClient:
     async def converse(self, body: dict[str, Any]) -> AsyncGenerator[dict[str, Any]]:
         """Send a conversation and yield the events of the answer.
 
-        An error event raises the matching error.
+        An error event raises the matching error, and so does an answer that
+        stops without a done event: it is not complete.
         """
         response = await self._request(
-            "POST", "/conversation", client_timeout=STREAM_TIMEOUT, json=body
+            "POST", "/conversation", client_timeout=STREAM_TIMEOUT, json_body=body
         )
+        done = False
         try:
             async for event in iter_sse_events(response.content.iter_any()):
                 if event["type"] == "error":
@@ -198,24 +215,32 @@ class HyperNoesisClient:
                     raise self._async_handle_error(
                         error_from_code(code if isinstance(code, str) else None)
                     )
+                done = done or event["type"] == "done"
                 yield event
         except (ClientError, TimeoutError) as err:
             raise HyperNoesisError("connection") from err
         finally:
             response.release()
+        if not done:
+            raise HyperNoesisError("connection")
 
     async def transcribe(self, audio: bytes, language: str, keyterms: list[str]) -> str:
         """Return the text spoken in raw 16 kHz 16-bit mono PCM audio."""
-        form = FormData()
-        form.add_field(
-            "audio",
-            audio,
-            filename="audio.pcm",
-            content_type="application/octet-stream",
-        )
-        form.add_field("language", language)
-        form.add_field("keyterms", json.dumps(keyterms, ensure_ascii=False))
-        data = await self._json("POST", "/stt", client_timeout=STT_TIMEOUT, data=form)
+
+        def form() -> FormData:
+            # A form can be sent only once, so a retry needs a new one.
+            form = FormData()
+            form.add_field(
+                "audio",
+                audio,
+                filename="audio.pcm",
+                content_type="application/octet-stream",
+            )
+            form.add_field("language", language)
+            form.add_field("keyterms", json.dumps(keyterms, ensure_ascii=False))
+            return form
+
+        data = await self._json("POST", "/stt", client_timeout=STT_TIMEOUT, form=form)
         text = data.get("text")
         return text.strip() if isinstance(text, str) else ""
 
@@ -229,7 +254,7 @@ class HyperNoesisClient:
         if voice:
             body["voice"] = voice
         response = await self._request(
-            "POST", "/tts", client_timeout=STREAM_TIMEOUT, json=body
+            "POST", "/tts", client_timeout=STREAM_TIMEOUT, json_body=body
         )
         try:
             async for chunk in response.content.iter_any():
@@ -262,29 +287,37 @@ class HyperNoesisClient:
         return data
 
     async def _request(
-        self, method: str, path: str, *, client_timeout: ClientTimeout, **kwargs: Any
+        self,
+        method: str,
+        path: str,
+        *,
+        client_timeout: ClientTimeout,
+        json_body: Any = None,
+        form: Callable[[], FormData] | None = None,
     ) -> ClientResponse:
         """Make a request, return the response or raise a typed error."""
-        try:
-            token = await self._get_token()
-        except OAuth2TokenRequestReauthError as err:
-            raise self._async_handle_error(
-                HyperNoesisAuthError("invalid_grant")
-            ) from err
-        except (ClientError, TimeoutError) as err:
-            # Includes token endpoint failures that are worth a retry.
-            raise HyperNoesisError("connection") from err
-
-        try:
-            response = await self._session.request(
+        token = await self._token(None)
+        response = await self._send(
+            method,
+            path,
+            token,
+            client_timeout=client_timeout,
+            json_body=json_body,
+            form=form,
+        )
+        if response.status == HTTPStatus.UNAUTHORIZED:
+            # The server can refuse a token before it expires, for example
+            # after a restart: replace it once before asking to sign in again.
+            response.release()
+            token = await self._token(token)
+            response = await self._send(
                 method,
-                f"{self._api_url}{path}",
-                headers={"Authorization": f"Bearer {token}"},
-                timeout=client_timeout,
-                **kwargs,
+                path,
+                token,
+                client_timeout=client_timeout,
+                json_body=json_body,
+                form=form,
             )
-        except (ClientError, TimeoutError) as err:
-            raise HyperNoesisError("connection") from err
 
         if response.status >= 400:
             code: str | None = None
@@ -299,9 +332,44 @@ class HyperNoesisClient:
             LOGGER.debug("Request to %s failed: %s %s", path, response.status, code)
             raise self._async_handle_error(error_from_code(code, response.status))
 
-        if path != "/me":
+        if path in PAID_PATHS:
             self._async_delete_no_credits_issue()
         return response
+
+    async def _token(self, refused: str | None) -> str:
+        """Return a valid access token, replacing the one that was refused."""
+        try:
+            return await self._get_token(refused)
+        except OAuth2TokenRequestReauthError as err:
+            raise self._async_handle_error(
+                HyperNoesisAuthError("invalid_grant")
+            ) from err
+        except (ClientError, TimeoutError) as err:
+            # Includes token endpoint failures that are worth a retry.
+            raise HyperNoesisError("connection") from err
+
+    async def _send(
+        self,
+        method: str,
+        path: str,
+        token: str,
+        *,
+        client_timeout: ClientTimeout,
+        json_body: Any,
+        form: Callable[[], FormData] | None,
+    ) -> ClientResponse:
+        """Send one request with the token."""
+        try:
+            return await self._session.request(
+                method,
+                f"{self._api_url}{path}",
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=client_timeout,
+                json=json_body,
+                data=form() if form is not None else None,
+            )
+        except (ClientError, TimeoutError) as err:
+            raise HyperNoesisError("connection") from err
 
     def _async_handle_error(self, error: HyperNoesisError) -> HyperNoesisError:
         """Start reauth or show the repair issue that the error calls for."""
@@ -310,18 +378,25 @@ class HyperNoesisClient:
         if isinstance(error, HyperNoesisAuthError):
             self._entry.async_start_reauth(self._hass)
         elif isinstance(error, HyperNoesisNoCreditsError):
+            self._async_create_no_credits_issue()
+        return error
+
+    def _async_create_no_credits_issue(self) -> None:
+        """Show that the credits have run out."""
+        if self._entry is not None:
             ir.async_create_issue(
                 self._hass,
                 DOMAIN,
-                ISSUE_NO_CREDITS,
+                no_credits_issue_id(self._entry.entry_id),
                 is_fixable=False,
                 severity=ir.IssueSeverity.WARNING,
                 translation_key=ISSUE_NO_CREDITS,
                 learn_more_url=WEBSITE_URL,
             )
-        return error
 
     def _async_delete_no_credits_issue(self) -> None:
-        """Remove the repair issue once requests work again."""
+        """Remove the repair issue once the credits are back."""
         if self._entry is not None:
-            ir.async_delete_issue(self._hass, DOMAIN, ISSUE_NO_CREDITS)
+            ir.async_delete_issue(
+                self._hass, DOMAIN, no_credits_issue_id(self._entry.entry_id)
+            )

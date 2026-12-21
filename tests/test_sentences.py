@@ -6,6 +6,7 @@ import pytest
 
 from custom_components.hypernoesis.mp3 import Mp3Joiner, strip_header
 from custom_components.hypernoesis.sentences import SentenceSplitter
+from custom_components.hypernoesis.text import truncate_utf16, utf16_len
 
 
 def _split(*chunks: str) -> list[str]:
@@ -52,6 +53,31 @@ def test_long_text_without_end() -> None:
     pieces = splitter.add("word " * 10) + splitter.finish()
     assert all(0 < len(piece) <= 20 for piece in pieces)
     assert " ".join(pieces).split() == ["word"] * 10
+
+
+def test_long_sentence_at_once() -> None:
+    """A sentence longer than the limit is cut, also when it arrives at once."""
+    splitter = SentenceSplitter(max_chars=20)
+    pieces = splitter.add("word " * 10 + "end. Next") + splitter.finish()
+    assert all(0 < utf16_len(piece) <= 20 for piece in pieces)
+    assert " ".join(pieces).split() == [*["word"] * 10, "end.", "Next"]
+
+
+def test_limit_counts_utf16() -> None:
+    """The limit counts UTF-16 code units, as the server does: an emoji is two."""
+    splitter = SentenceSplitter(max_chars=10)
+    pieces = splitter.add("😀" * 12) + splitter.finish()
+    assert pieces == ["😀" * 5, "😀" * 5, "😀" * 2]
+
+
+@pytest.mark.parametrize(
+    ("text", "limit", "expected"),
+    [("abc", 5, "abc"), ("abcdef", 3, "abc"), ("a😀b", 2, "a"), ("😀😀", 3, "😀")],
+)
+def test_truncate_utf16(text: str, limit: int, expected: str) -> None:
+    """Text is cut by UTF-16 code units and never inside a character."""
+    assert truncate_utf16(text, limit) == expected
+    assert utf16_len(truncate_utf16(text, limit)) <= limit
 
 
 def _id3(size: int = 20) -> bytes:

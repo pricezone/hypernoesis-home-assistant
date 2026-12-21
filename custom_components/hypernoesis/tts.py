@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncGenerator, AsyncIterable
+from contextlib import aclosing
 from typing import TYPE_CHECKING, Any, override
 
 from homeassistant.components.tts import (
@@ -15,10 +16,11 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .api import HyperNoesisError
-from .const import CONF_VOICE, SUPPORTED_LANGUAGES
+from .const import CONF_VOICE, LOGGER, SUPPORTED_LANGUAGES
 from .entity import HyperNoesisEntity, ha_error
 from .mp3 import Mp3Joiner
-from .sentences import SentenceSplitter
+from .sentences import MAX_PIECE_CHARS, SentenceSplitter
+from .text import utf16_len
 
 if TYPE_CHECKING:
     from . import HyperNoesisConfigEntry
@@ -39,6 +41,8 @@ async def async_setup_entry(
 class HyperNoesisTextToSpeechEntity(TextToSpeechEntity, HyperNoesisEntity):
     """Speak Greek or English with the voices of HyperNoesis."""
 
+    # Home Assistant refuses to speak with an engine that has no name.
+    _attr_translation_key = "text_to_speech"
     _attr_supported_languages = SUPPORTED_LANGUAGES
     _attr_supported_options = [CONF_VOICE]
 
@@ -49,9 +53,15 @@ class HyperNoesisTextToSpeechEntity(TextToSpeechEntity, HyperNoesisEntity):
         self._voices = [
             Voice(voice.voice_id, voice.name) for voice in entry.runtime_data.voices
         ]
-        default_voice = entry.options.get(CONF_VOICE) or (
-            self._voices[0].voice_id if self._voices else None
-        )
+        default_voice = self._voices[0].voice_id if self._voices else None
+        if voice := entry.options.get(CONF_VOICE):
+            if any(known.voice_id == voice for known in self._voices):
+                default_voice = voice
+            else:
+                LOGGER.warning(
+                    "The chosen voice is no longer offered, using %s instead",
+                    default_voice,
+                )
         # Part of the cache key, so a new voice is not served from the cache.
         self._attr_default_options = {CONF_VOICE: default_voice}
 
@@ -72,10 +82,14 @@ class HyperNoesisTextToSpeechEntity(TextToSpeechEntity, HyperNoesisEntity):
         audio = bytearray()
         try:
             for piece in _group(pieces):
-                async for chunk in joiner.piece(
-                    self.client.speak(piece, language, options.get(CONF_VOICE))
+                async with (
+                    aclosing(
+                        self.client.speak(piece, language, options.get(CONF_VOICE))
+                    ) as chunks,
+                    aclosing(joiner.piece(chunks)) as cleaned,
                 ):
-                    audio += chunk
+                    async for chunk in cleaned:
+                        audio += chunk
         except HyperNoesisError as err:
             raise ha_error(err) from err
         return "mp3", bytes(audio)
@@ -100,24 +114,29 @@ class HyperNoesisTextToSpeechEntity(TextToSpeechEntity, HyperNoesisEntity):
         try:
             if (first := await sentences.get()) is None:
                 return
-            async for chunk in joiner.piece(
-                self.client.speak(first, request.language, voice)
+            async with (
+                aclosing(self.client.speak(first, request.language, voice)) as chunks,
+                aclosing(joiner.piece(chunks)) as cleaned,
             ):
-                # Fetch the next sentence once the first one is on its way, so
-                # its request does not overtake the first one.
-                if prefetch is None:
-                    prefetch = self._async_prefetch(sentences, request.language, voice)
-                yield chunk
+                async for chunk in cleaned:
+                    # Fetch the next sentence once the first one is on its way,
+                    # so its request does not overtake the first one.
+                    if prefetch is None:
+                        prefetch = self._async_prefetch(
+                            sentences, request.language, voice
+                        )
+                    yield chunk
             if prefetch is None:
                 prefetch = self._async_prefetch(sentences, request.language, voice)
             while (audio := await prefetch) is not None:
                 prefetch = self._async_prefetch(sentences, request.language, voice)
-                async for chunk in joiner.piece(_once(audio)):
-                    yield chunk
+                async with aclosing(joiner.piece(_once(audio))) as cleaned:
+                    async for chunk in cleaned:
+                        yield chunk
         except HyperNoesisError as err:
             raise ha_error(err) from err
         finally:
-            reader.cancel()
+            _cancel(reader)
             if prefetch is not None:
                 _cancel(prefetch)
 
@@ -133,9 +152,8 @@ class HyperNoesisTextToSpeechEntity(TextToSpeechEntity, HyperNoesisEntity):
         """Wait for the next sentence and return its audio, None at the end."""
         if (sentence := await sentences.get()) is None:
             return None
-        return b"".join(
-            [chunk async for chunk in self.client.speak(sentence, language, voice)]
-        )
+        async with aclosing(self.client.speak(sentence, language, voice)) as chunks:
+            return b"".join([chunk async for chunk in chunks])
 
 
 async def _read_sentences(
@@ -153,19 +171,19 @@ async def _read_sentences(
         sentences.put_nowait(None)
 
 
-def _group(sentences: list[str], max_chars: int = 5_000) -> list[str]:
+def _group(sentences: list[str], max_chars: int = MAX_PIECE_CHARS) -> list[str]:
     """Join sentences into as few pieces as the length limit allows."""
     pieces: list[str] = []
     for sentence in sentences:
-        if pieces and len(pieces[-1]) + 1 + len(sentence) <= max_chars:
+        if pieces and utf16_len(pieces[-1]) + 1 + utf16_len(sentence) <= max_chars:
             pieces[-1] += " " + sentence
         else:
             pieces.append(sentence)
     return pieces
 
 
-def _cancel(task: asyncio.Task[bytes | None]) -> None:
-    """Cancel a fetch that is no longer needed, or take its error if it failed."""
+def _cancel(task: asyncio.Task[Any]) -> None:
+    """Cancel a task that is no longer needed, or take its error if it failed."""
     if not task.done():
         task.cancel()
     elif not task.cancelled():

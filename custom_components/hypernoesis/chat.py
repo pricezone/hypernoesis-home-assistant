@@ -8,6 +8,8 @@ from homeassistant.components import conversation
 from homeassistant.helpers import llm
 from homeassistant.helpers.json import json_dumps
 
+from .text import truncate_utf16
+
 try:
     from probatio import to_openapi
 except ImportError:  # Home Assistant 2026.8 still uses voluptuous
@@ -18,9 +20,11 @@ MAX_MESSAGES = 200
 MAX_USER_CHARS = 8_000
 MAX_ASSISTANT_CHARS = 20_000
 MAX_TOOLS = 128
+MAX_TOOL_CALLS = 32
 MAX_TOOL_DESCRIPTION_CHARS = 4_000
 MAX_HOME_CHARS = 100_000
 MAX_BODY_BYTES = 1_000_000
+# Text limits count UTF-16 code units, as the server does.
 # Room for the JSON around the messages and for any difference in encoding.
 BODY_MARGIN_BYTES = 10_000
 TOOL_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -36,7 +40,7 @@ def build_request(chat_log: conversation.ChatLog, language: str) -> dict[str, An
         "language": language,
         "messages": [],
         "tools": format_tools(chat_log.llm_api),
-        "home": home.strip()[:MAX_HOME_CHARS],
+        "home": truncate_utf16(home.strip(), MAX_HOME_CHARS),
     }
     budget = MAX_BODY_BYTES - BODY_MARGIN_BYTES - _size(body)
     body["messages"] = trim_messages(convert_content(chat_log.content), budget)
@@ -50,7 +54,9 @@ def format_tools(llm_api: llm.APIInstance | None) -> list[dict[str, Any]]:
     tools = [
         {
             "name": tool.name,
-            "description": (tool.description or "")[:MAX_TOOL_DESCRIPTION_CHARS],
+            "description": truncate_utf16(
+                tool.description or "", MAX_TOOL_DESCRIPTION_CHARS
+            ),
             "parameters": _json_schema(tool.parameters, llm_api.custom_serializer),
         }
         for tool in llm_api.tools
@@ -82,16 +88,23 @@ def convert_content(content: Iterable[conversation.Content]) -> list[Message]:
     tool_call_ids: set[str] = set()
     for item in content:
         if isinstance(item, conversation.UserContent):
-            messages.append({"role": "user", "content": item.content[:MAX_USER_CHARS]})
+            messages.append(
+                {
+                    "role": "user",
+                    "content": truncate_utf16(item.content, MAX_USER_CHARS),
+                }
+            )
         elif isinstance(item, conversation.AssistantContent):
             message: Message = {"role": "assistant"}
             if item.content:
-                message["content"] = item.content[:MAX_ASSISTANT_CHARS]
+                message["content"] = truncate_utf16(item.content, MAX_ASSISTANT_CHARS)
+            # Results of the calls left out are left out too, as their ids are
+            # never seen.
             if tool_calls := [
                 {"id": call.id, "name": call.tool_name, "args": call.tool_args}
                 for call in item.tool_calls or ()
                 if not call.external
-            ]:
+            ][:MAX_TOOL_CALLS]:
                 message["toolCalls"] = tool_calls
                 tool_call_ids.update(call["id"] for call in tool_calls)
             if len(message) > 1:

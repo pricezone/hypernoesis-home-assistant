@@ -9,21 +9,29 @@ import voluptuous as vol
 
 from custom_components.hypernoesis.chat import (
     MAX_MESSAGES,
+    MAX_TOOL_CALLS,
     convert_content,
     trim_messages,
 )
-from custom_components.hypernoesis.const import DOMAIN, ISSUE_NO_CREDITS
 from custom_components.hypernoesis.conversation import MAX_TOOL_ROUNDS
 from homeassistant.components import conversation
 from homeassistant.components.homeassistant.exposed_entities import async_expose_entity
 from homeassistant.config_entries import SOURCE_REAUTH
 from homeassistant.const import CONF_LLM_HASS_API
 from homeassistant.core import Context, HomeAssistant
-from homeassistant.helpers import intent, issue_registry as ir, llm
+from homeassistant.helpers import intent, llm
 from homeassistant.setup import async_setup_component
 from homeassistant.util.json import JsonObjectType
 
-from .conftest import API_URL, ResponseQueue, sse
+from .conftest import (
+    API_URL,
+    NEW_TOKEN,
+    TOKEN_URL,
+    ResponseQueue,
+    calls,
+    no_credits_issue,
+    sse,
+)
 
 AGENT_ID = "conversation.hypernoesis"
 
@@ -113,6 +121,9 @@ async def _converse(
 
 def _speech(result: conversation.ConversationResult) -> str:
     return result.response.speech["plain"]["speech"]
+
+
+UNAVAILABLE = "I can't reach HyperNoesis right now, please try again soon."
 
 
 @pytest.mark.usefixtures("light_tool", "setup_integration")
@@ -254,13 +265,13 @@ async def test_no_credits(hass: HomeAssistant, conversation_api: ResponseQueue) 
     result = await _converse(hass, "γεια", "el-GR")
     assert result.response.response_type is intent.IntentResponseType.ACTION_DONE
     assert _speech(result).startswith("Τελείωσαν οι μονάδες σου")
-    issue = ir.async_get(hass).async_get_issue(DOMAIN, ISSUE_NO_CREDITS)
+    issue = no_credits_issue(hass)
     assert issue is not None
     assert issue.learn_more_url == "https://www.hypernoesis.ai"
 
     conversation_api.add(sse({"type": "text", "text": "Γεια!"}))
     await _converse(hass, "γεια", "el")
-    assert ir.async_get(hass).async_get_issue(DOMAIN, ISSUE_NO_CREDITS) is None
+    assert no_credits_issue(hass) is None
 
 
 @pytest.mark.usefixtures("light_tool", "setup_integration")
@@ -276,7 +287,7 @@ async def test_no_credits_mid_stream(
     )
     result = await _converse(hass, "hello")
     assert _speech(result).startswith("Your HyperNoesis credits have run out")
-    assert ir.async_get(hass).async_get_issue(DOMAIN, ISSUE_NO_CREDITS) is not None
+    assert no_credits_issue(hass) is not None
 
 
 @pytest.mark.usefixtures("light_tool", "setup_integration")
@@ -289,7 +300,41 @@ async def test_daily_limit(
     assert _speech(result) == (
         "You have reached today's HyperNoesis limit, please try again tomorrow."
     )
-    assert ir.async_get(hass).async_get_issue(DOMAIN, ISSUE_NO_CREDITS) is None
+    assert no_credits_issue(hass) is None
+
+
+@pytest.mark.usefixtures("light_tool", "setup_integration")
+async def test_payment_required_without_code(
+    hass: HomeAssistant, conversation_api: ResponseQueue
+) -> None:
+    """A 402 without our code, for example from the host, is not about credits."""
+    conversation_api.add(b"<html>Payment required</html>", status=402)
+    result = await _converse(hass, "hello")
+    assert _speech(result) == UNAVAILABLE
+    assert no_credits_issue(hass) is None
+
+
+@pytest.mark.usefixtures("light_tool", "setup_integration")
+async def test_refused_token_refreshed(
+    hass: HomeAssistant, conversation_api: ResponseQueue, mock_api: AiohttpClientMocker
+) -> None:
+    """A token refused before it expires is refreshed and the request repeated."""
+    mock_api.post(TOKEN_URL, json=NEW_TOKEN)
+    conversation_api.add(b'{"code":"error.unauthorized"}', status=401)
+    conversation_api.add(sse({"type": "text", "text": "Hi!"}))
+
+    result = await _converse(hass, "hi")
+
+    assert _speech(result) == "Hi!"
+    assert len(conversation_api.requests) == 2
+    assert len(calls(mock_api, "post", TOKEN_URL)) == 1
+    headers = [
+        headers["Authorization"]
+        for _method, url, _data, headers in mock_api.mock_calls
+        if url.path.endswith("/conversation")
+    ]
+    assert headers == ["Bearer access-1", "Bearer access-2"]
+    assert not hass.config_entries.flow.async_progress()
 
 
 @pytest.mark.usefixtures("light_tool")
@@ -297,8 +342,11 @@ async def test_unauthorized_starts_reauth(
     hass: HomeAssistant,
     setup_integration: MockConfigEntry,
     conversation_api: ResponseQueue,
+    mock_api: AiohttpClientMocker,
 ) -> None:
-    """A refused token is spoken and starts reauth."""
+    """A token refused again after a refresh is spoken and starts reauth."""
+    mock_api.post(TOKEN_URL, json=NEW_TOKEN)
+    conversation_api.add(b'{"code":"error.unauthorized"}', status=401)
     conversation_api.add(b'{"code":"error.unauthorized"}', status=401)
     result = await _converse(hass, "γεια", "el")
     assert _speech(result).startswith("Χάθηκε η σύνδεση")
@@ -306,6 +354,20 @@ async def test_unauthorized_starts_reauth(
     flows = hass.config_entries.flow.async_progress()
     assert [flow["context"]["source"] for flow in flows] == [SOURCE_REAUTH]
     assert flows[0]["context"]["entry_id"] == setup_integration.entry_id
+
+
+@pytest.mark.usefixtures("light_tool", "setup_integration")
+async def test_unauthorized_without_code(
+    hass: HomeAssistant, conversation_api: ResponseQueue, mock_api: AiohttpClientMocker
+) -> None:
+    """A 401 without our code, for example from a proxy, does not ask to sign in."""
+    mock_api.post(TOKEN_URL, json=NEW_TOKEN)
+    conversation_api.add(b"Unauthorized", status=401)
+    conversation_api.add(b"Unauthorized", status=401)
+    result = await _converse(hass, "hello")
+    await hass.async_block_till_done()
+    assert _speech(result) == UNAVAILABLE
+    assert not hass.config_entries.flow.async_progress()
 
 
 @pytest.mark.usefixtures("setup_integration")
@@ -337,9 +399,71 @@ async def test_empty_answer(
     """An answer without text is replaced with a spoken reply."""
     conversation_api.add(sse({"type": "done", "reason": "other"}))
     result = await _converse(hass, "hello")
-    assert (
-        _speech(result) == "I can't reach HyperNoesis right now, please try again soon."
+    assert _speech(result) == UNAVAILABLE
+
+
+@pytest.mark.parametrize(
+    "empty_round",
+    [sse({"type": "done", "reason": "stop"}), sse(done=False)],
+    ids=["done", "cut"],
+)
+@pytest.mark.usefixtures("setup_integration")
+async def test_empty_round_after_tools(
+    hass: HomeAssistant,
+    conversation_api: ResponseQueue,
+    light_tool: LightTool,
+    empty_round: bytes,
+) -> None:
+    """An empty answer after a tool round ends the turn, it is not sent again."""
+    conversation_api.add(
+        sse(
+            {
+                "type": "tool_call",
+                "id": "call-1",
+                "name": "set_light",
+                "args": {"name": "kitchen"},
+            }
+        )
     )
+    for _ in range(MAX_TOOL_ROUNDS):
+        conversation_api.add(empty_round)
+
+    result = await _converse(hass, "toggle the kitchen light")
+
+    assert len(conversation_api.requests) == 2
+    assert len(light_tool.calls) == 1
+    assert _speech(result) == UNAVAILABLE
+
+
+@pytest.mark.usefixtures("setup_integration")
+async def test_tool_calls_per_answer(
+    hass: HomeAssistant, conversation_api: ResponseQueue, light_tool: LightTool
+) -> None:
+    """At most 32 tool calls of one answer run, as the server takes no more."""
+    conversation_api.add(
+        sse(
+            *(
+                {
+                    "type": "tool_call",
+                    "id": f"call-{index}",
+                    "name": "set_light",
+                    "args": {"name": f"light {index}"},
+                }
+                for index in range(MAX_TOOL_CALLS + 8)
+            )
+        )
+    )
+    conversation_api.add(sse({"type": "text", "text": "Done."}))
+
+    result = await _converse(hass, "all lights")
+
+    assert _speech(result) == "Done."
+    assert len(light_tool.calls) == MAX_TOOL_CALLS
+    messages = conversation_api.requests[1]["messages"]
+    assert len(messages[-MAX_TOOL_CALLS - 1]["toolCalls"]) == MAX_TOOL_CALLS
+    assert [message["role"] for message in messages[-MAX_TOOL_CALLS:]] == [
+        "tool"
+    ] * MAX_TOOL_CALLS
 
 
 @pytest.mark.parametrize("entry_options", [{CONF_LLM_HASS_API: []}])
@@ -473,6 +597,42 @@ def test_convert_content_limits() -> None:
         {"role": "user", "content": "u" * 8_000},
         {"role": "assistant", "content": "a" * 20_000},
     ]
+
+
+def test_convert_content_counts_utf16() -> None:
+    """Limits count UTF-16 code units, as the server does: an emoji is two."""
+    content = [
+        conversation.SystemContent(content="system"),
+        conversation.UserContent(content="😀" * 4_001),
+    ]
+    (message,) = convert_content(content)
+    assert message["content"] == "😀" * 4_000
+
+
+def test_convert_content_tool_calls() -> None:
+    """An answer keeps 32 tool calls, and only their results."""
+    calls_ = [
+        llm.ToolInput(id=f"c{index}", tool_name="t", tool_args={})
+        for index in range(MAX_TOOL_CALLS + 2)
+    ]
+    content = [
+        conversation.SystemContent(content="system"),
+        conversation.UserContent(content="go"),
+        conversation.AssistantContent(agent_id=AGENT_ID, tool_calls=calls_),
+        *(
+            conversation.ToolResultContent(
+                agent_id=AGENT_ID,
+                tool_call_id=call.id,
+                tool_name="t",
+                **_result({"ok": True}),
+            )
+            for call in calls_
+        ),
+    ]
+    messages = convert_content(content)
+    assert len(messages[1]["toolCalls"]) == MAX_TOOL_CALLS
+    assert len(messages) == 2 + MAX_TOOL_CALLS
+    assert messages[-1]["toolCallId"] == f"c{MAX_TOOL_CALLS - 1}"
 
 
 def _result(data: JsonObjectType) -> dict[str, Any]:

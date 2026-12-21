@@ -12,6 +12,7 @@ BASE_URL_ENV: Final = "HYPERNOESIS_BASE_URL"
 API_PATH: Final = "/api/v1/assist"
 AUTHORIZE_PATH: Final = "/api/auth/oauth2/authorize"
 TOKEN_PATH: Final = "/api/auth/oauth2/token"
+REVOKE_PATH: Final = "/api/auth/oauth2/revoke"
 
 CLIENT_ID: Final = "hypernoesis-home-assistant"
 OAUTH_SCOPE: Final = "assist offline_access"

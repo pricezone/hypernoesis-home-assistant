@@ -2,6 +2,7 @@
 
 from collections.abc import AsyncIterator, Generator
 import json
+from pathlib import Path
 import time
 from typing import Any
 from unittest.mock import patch
@@ -14,10 +15,11 @@ from pytest_homeassistant_custom_component.test_util.aiohttp import (
 )
 from yarl import URL
 
-from custom_components.hypernoesis.const import DOMAIN
+from custom_components.hypernoesis.const import DOMAIN, ISSUE_NO_CREDITS
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_LLM_HASS_API
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.setup import async_setup_component
 
 BASE_URL = "https://www.hypernoesis.ai"
@@ -31,6 +33,12 @@ ME = {
     "dailyLimit": 500,
     "usedToday": 12,
 }
+NEW_TOKEN = {
+    "access_token": "access-2",
+    "refresh_token": "refresh-2",
+    "token_type": "Bearer",
+    "expires_in": 3600,
+}
 VOICES = {
     "voices": [{"id": "voice-1", "name": "Νοή"}, {"id": "voice-2", "name": "Ada"}]
 }
@@ -39,6 +47,15 @@ VOICES = {
 @pytest.fixture(autouse=True)
 def auto_enable_custom_integrations(enable_custom_integrations: None) -> None:
     """Enable the integration in every test."""
+
+
+@pytest.fixture(autouse=True)
+def tts_cache_dir(tmp_path: Path) -> Generator[Path]:
+    """Keep the speech cache of Home Assistant in a temporary folder."""
+    with patch(
+        "homeassistant.components.tts._init_tts_cache_dir", return_value=str(tmp_path)
+    ):
+        yield tmp_path
 
 
 @pytest.fixture
@@ -101,6 +118,18 @@ def no_setup() -> Generator[None]:
         yield
 
 
+def no_credits_issue(hass: HomeAssistant) -> ir.IssueEntry | None:
+    """Return the no-credits repair issue, if there is one."""
+    return next(
+        (
+            issue
+            for issue in ir.async_get(hass).issues.values()
+            if issue.domain == DOMAIN and issue.translation_key == ISSUE_NO_CREDITS
+        ),
+        None,
+    )
+
+
 def calls(mocker: AiohttpClientMocker, method: str, url: str) -> list[Any]:
     """Return the data sent in the requests to one URL."""
     return [
@@ -110,8 +139,14 @@ def calls(mocker: AiohttpClientMocker, method: str, url: str) -> list[Any]:
     ]
 
 
-def sse(*events: dict[str, Any]) -> bytes:
-    """Return a server-sent event stream."""
+def sse(*events: dict[str, Any], done: bool = True) -> bytes:
+    """Return a server-sent event stream.
+
+    It ends with a done event, unless it has one or an error event already or
+    done is False.
+    """
+    if done and not any(event["type"] in ("done", "error") for event in events):
+        events = (*events, {"type": "done", "reason": "stop"})
     return b"".join(
         b"data: " + json.dumps(event, ensure_ascii=False).encode() + b"\n\n"
         for event in events

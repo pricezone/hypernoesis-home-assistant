@@ -3,6 +3,8 @@
 import re
 from typing import Final
 
+from .text import truncate_utf16, utf16_len
+
 # Greek ends a question with ";", the Greek question mark is "\u037e".
 TERMINATORS: Final = frozenset(".!?;\u037e…")
 CLOSERS: Final = frozenset("\"')]}»”’")
@@ -31,6 +33,7 @@ ABBREVIATIONS: Final = frozenset(
 )
 # "π.χ.", "e.g.", "U.S.", single initials such as "J." and numbers such as "1.".
 DOTTED_WORD: Final = re.compile(r"(?:\w\.)+|\d+\.")
+# In UTF-16 code units, as the server counts them.
 MAX_PIECE_CHARS: Final = 5_000
 
 
@@ -56,7 +59,7 @@ class SentenceSplitter:
         """Return what is left once the text is complete."""
         rest, self._buffer = self._buffer.strip(), ""
         pieces: list[str] = []
-        while len(rest) > self._max_chars:
+        while utf16_len(rest) > self._max_chars:
             cut = _cut_long(rest, self._max_chars)
             pieces.append(rest[:cut].strip())
             rest = rest[cut:].strip()
@@ -65,30 +68,39 @@ class SentenceSplitter:
         return pieces
 
     def _sentence_end(self) -> int | None:
-        """Return where the first complete sentence in the buffer ends."""
+        """Return where the first complete sentence in the buffer ends.
+
+        A sentence longer than the limit is cut before the limit.
+        """
         text = self._buffer
-        index = 0
-        while index < len(text):
-            char = text[index]
-            if char == "\n":
-                return index + 1
-            if char in TERMINATORS:
-                end = index
-                while end < len(text) and text[end] in TERMINATORS:
-                    end += 1
-                while end < len(text) and text[end] in CLOSERS:
-                    end += 1
-                if end == len(text):
-                    # The next character decides, as in "3.5" or "π.χ.".
-                    break
-                if text[end].isspace() and not _is_abbreviation(text, index, end):
-                    return end
-                index = end
-                continue
-            index += 1
-        if len(text) > self._max_chars:
+        end = _find_end(text)
+        if utf16_len(text if end is None else text[:end]) > self._max_chars:
             return _cut_long(text, self._max_chars)
-        return None
+        return end
+
+
+def _find_end(text: str) -> int | None:
+    """Return where the first complete sentence of a text ends."""
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char == "\n":
+            return index + 1
+        if char in TERMINATORS:
+            end = index
+            while end < len(text) and text[end] in TERMINATORS:
+                end += 1
+            while end < len(text) and text[end] in CLOSERS:
+                end += 1
+            if end == len(text):
+                # The next character decides, as in "3.5" or "π.χ.".
+                break
+            if text[end].isspace() and not _is_abbreviation(text, index, end):
+                return end
+            index = end
+            continue
+        index += 1
+    return None
 
 
 def _is_abbreviation(text: str, index: int, end: int) -> bool:
@@ -104,5 +116,6 @@ def _is_abbreviation(text: str, index: int, end: int) -> bool:
 
 def _cut_long(text: str, max_chars: int) -> int:
     """Return where to cut a text that has no sentence end in time."""
-    cut = text.rfind(" ", 0, max_chars)
-    return cut if cut > 0 else max_chars
+    limit = max(len(truncate_utf16(text, max_chars)), 1)
+    cut = text.rfind(" ", 0, limit)
+    return cut if cut > 0 else limit

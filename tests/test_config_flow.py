@@ -6,6 +6,7 @@
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+from aiohttp import ClientError
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
@@ -25,9 +26,10 @@ from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.setup import async_setup_component
 
-from .conftest import AUTHORIZE_URL, ME, TOKEN_URL, USER_ID, calls
+from .conftest import AUTHORIZE_URL, BASE_URL, ME, TOKEN_URL, USER_ID, calls
 
 REDIRECT_URI = "https://my.home-assistant.io/redirect/oauth"
+REVOKE_URL = f"{BASE_URL}/api/auth/oauth2/revoke"
 NEW_TOKEN = {
     "access_token": "access-2",
     "refresh_token": "refresh-2",
@@ -145,6 +147,48 @@ async def test_base_url_override(
 
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert result["data"][CONF_BASE_URL] == "https://dev.example.com"
+    assert result["title"] == "HyperNoesis (dev.example.com)"
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    ["http://dev.example.com", "ftp://localhost", "not a url"],
+)
+async def test_base_url_override_must_be_secure(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch, base_url: str
+) -> None:
+    """Another server must use https, unless it runs on this computer."""
+    monkeypatch.setenv("HYPERNOESIS_BASE_URL", base_url)
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "invalid_base_url"
+
+
+@pytest.mark.usefixtures("no_setup")
+async def test_base_url_override_local(
+    hass: HomeAssistant,
+    hass_client_no_auth: ClientSessionGenerator,
+    aioclient_mock: AiohttpClientMocker,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A server on this computer may use plain http."""
+    monkeypatch.setenv("HYPERNOESIS_BASE_URL", "http://localhost:3000")
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+    result = await _sign_in(
+        hass,
+        result,
+        hass_client_no_auth,
+        aioclient_mock,
+        authorize_url="http://localhost:3000/api/auth/oauth2/authorize",
+        token_url="http://localhost:3000/api/auth/oauth2/token",
+    )
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["title"] == "HyperNoesis (localhost:3000)"
 
 
 @pytest.mark.usefixtures("no_setup")
@@ -156,6 +200,7 @@ async def test_already_configured(
 ) -> None:
     """The same account can be connected only once."""
     config_entry.add_to_hass(hass)
+    aioclient_mock.post(REVOKE_URL)
     result = await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": SOURCE_USER}
     )
@@ -163,6 +208,14 @@ async def test_already_configured(
 
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "already_configured"
+    # The new sign-in is not kept, so the server is asked to forget it.
+    (body,) = calls(aioclient_mock, "post", REVOKE_URL)
+    assert body == {
+        "token": "refresh-2",
+        "token_type_hint": "refresh_token",
+        "client_id": CLIENT_ID,
+    }
+    assert config_entry.data["token"]["refresh_token"] == "refresh-1"
 
 
 @pytest.mark.parametrize(
@@ -231,11 +284,14 @@ async def test_reauth_wrong_account(
     result = await config_entry.start_reauth_flow(hass)
     result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
     other = {**ME, "user": {"id": "user-2", "name": "Someone else"}}
+    # A failed revoke does not change the outcome.
+    aioclient_mock.post(REVOKE_URL, exc=ClientError())
     result = await _sign_in(hass, result, hass_client_no_auth, aioclient_mock, me=other)
 
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "wrong_account"
     assert config_entry.data["token"]["access_token"] == "access-1"
+    assert len(calls(aioclient_mock, "post", REVOKE_URL)) == 1
 
 
 @pytest.mark.usefixtures("no_setup")
@@ -302,3 +358,26 @@ async def test_options_no_device_control(
     result = await hass.config_entries.options.async_configure(result["flow_id"], {})
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert setup_integration.options == {CONF_LLM_HASS_API: []}
+
+
+@pytest.mark.parametrize(
+    "entry_options", [{CONF_LLM_HASS_API: ["assist"], CONF_VOICE: "voice-2"}]
+)
+async def test_options_keep_voice_when_not_loaded(
+    hass: HomeAssistant, config_entry: MockConfigEntry
+) -> None:
+    """Without the voices to choose from, the saved voice stays."""
+    config_entry.add_to_hass(hass)
+
+    result = await hass.config_entries.options.async_init(config_entry.entry_id)
+    assert CONF_VOICE not in {str(key) for key in result["data_schema"].schema}
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_INSTRUCTIONS: "Be brief."}
+    )
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert config_entry.options == {
+        CONF_LLM_HASS_API: [],
+        CONF_INSTRUCTIONS: "Be brief.",
+        CONF_VOICE: "voice-2",
+    }

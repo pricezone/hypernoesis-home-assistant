@@ -15,6 +15,7 @@
       "reauth_successful": "Το HyperNoesis συνδέθηκε ξανά.",
       "invalid_auth": "Το HyperNoesis δεν δέχτηκε τη σύνδεση. Δοκίμασε ξανά.",
       "cannot_connect": "Δεν ήταν δυνατή η επικοινωνία με το HyperNoesis. Έλεγξε τη σύνδεση στο διαδίκτυο και δοκίμασε ξανά.",
+      "invalid_base_url": "Η διεύθυνση διακομιστή στο HYPERNOESIS_BASE_URL πρέπει να χρησιμοποιεί https, εκτός από το localhost.",
       "missing_configuration": "Η ενσωμάτωση δεν έχει εγκατασταθεί σωστά. Εγκατάστησέ τη ξανά και δοκίμασε πάλι.",
       "authorize_url_timeout": "Η προετοιμασία της σύνδεσης άργησε πολύ. Δοκίμασε ξανά.",
       "no_url_available": "Το Home Assistant δεν έχει διεύθυνση για να επιστρέψεις μετά τη σύνδεση.",
@@ -53,6 +54,16 @@
       },
       "used_today": {
         "name": "Μονάδες σήμερα"
+      }
+    },
+    "stt": {
+      "speech_to_text": {
+        "name": "Ομιλία σε κείμενο"
+      }
+    },
+    "tts": {
+      "text_to_speech": {
+        "name": "Κείμενο σε ομιλία"
       }
     }
   },

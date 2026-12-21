@@ -49,7 +49,6 @@ class HyperNoesisEntity(Entity):
     """An entity of the HyperNoesis service."""
 
     _attr_has_entity_name = True
-    _attr_name = None
 
     def __init__(self, entry: HyperNoesisConfigEntry) -> None:
         """Initialize the entity."""

@@ -15,6 +15,7 @@
       "reauth_successful": "HyperNoesis is connected again.",
       "invalid_auth": "HyperNoesis did not accept the sign-in. Please try again.",
       "cannot_connect": "Could not reach HyperNoesis. Check the internet connection and try again.",
+      "invalid_base_url": "The server address in HYPERNOESIS_BASE_URL must use https, except for localhost.",
       "missing_configuration": "The integration is not set up correctly. Reinstall it and try again.",
       "authorize_url_timeout": "Timed out while preparing the sign-in. Please try again.",
       "no_url_available": "Home Assistant has no address to return to after sign-in.",
@@ -53,6 +54,16 @@
       },
       "used_today": {
         "name": "Credits used today"
+      }
+    },
+    "stt": {
+      "speech_to_text": {
+        "name": "Speech to text"
+      }
+    },
+    "tts": {
+      "text_to_speech": {
+        "name": "Text to speech"
       }
     }
   },
