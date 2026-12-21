@@ -3,6 +3,18 @@
 All notable changes to this integration are listed here. Versions follow
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+- Control from /voice: control your home from a voice call at
+  www.hypernoesis.ai/voice through `relay.hypernoesis.eu`. Off by default.
+  Only safe kinds of exposed devices can be reached; locks, alarms, garage
+  doors, gates and doors never can. Every target is checked before a command
+  runs.
+- A home name per area in the options, for people with more than one house.
+- Repair messages when control from /voice moves to another Home Assistant or
+  is disconnected in the account.
+- The state of the relay connection in the diagnostics.
+
 ## 0.1.0 - beta
 
 First beta.
