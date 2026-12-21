@@ -1,0 +1,12 @@
+{
+  "entity": {
+    "sensor": {
+      "credits": {
+        "default": "mdi:wallet-outline"
+      },
+      "used_today": {
+        "default": "mdi:chart-bar"
+      }
+    }
+  }
+}

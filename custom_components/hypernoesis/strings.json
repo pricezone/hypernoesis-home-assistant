@@ -1,0 +1,82 @@
+{
+  "config": {
+    "step": {
+      "pick_implementation": {
+        "title": "Choose how to sign in"
+      },
+      "reauth_confirm": {
+        "title": "Connect HyperNoesis again",
+        "description": "The connection to your HyperNoesis account has stopped working. Sign in again to keep using your voice assistant."
+      }
+    },
+    "abort": {
+      "already_configured": "This HyperNoesis account is already connected.",
+      "wrong_account": "You signed in with a different HyperNoesis account. Sign in with the account that was connected before, or remove this integration and add it again.",
+      "reauth_successful": "HyperNoesis is connected again.",
+      "invalid_auth": "HyperNoesis did not accept the sign-in. Please try again.",
+      "cannot_connect": "Could not reach HyperNoesis. Check the internet connection and try again.",
+      "missing_configuration": "The integration is not set up correctly. Reinstall it and try again.",
+      "authorize_url_timeout": "Timed out while preparing the sign-in. Please try again.",
+      "no_url_available": "Home Assistant has no address to return to after sign-in.",
+      "oauth_error": "HyperNoesis sent an answer that Home Assistant could not use.",
+      "oauth_failed": "Could not finish the sign-in with HyperNoesis. Please try again.",
+      "oauth_timeout": "The sign-in took too long. Please try again.",
+      "oauth_unauthorized": "HyperNoesis refused the sign-in.",
+      "oauth_implementation_unavailable": "The sign-in is not available right now. Please try again later.",
+      "user_rejected_authorize": "The sign-in was cancelled: {error}"
+    },
+    "create_entry": {
+      "default": "Your HyperNoesis account is connected."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "HyperNoesis Voice options",
+        "data": {
+          "llm_hass_api": "Control Home Assistant",
+          "instructions": "Extra instructions",
+          "voice": "Voice"
+        },
+        "data_description": {
+          "llm_hass_api": "Lets the assistant control and read the devices you exposed to Assist. Leave it empty for an assistant that only talks.",
+          "instructions": "Optional. Anything the assistant should know about your home or how you like answers.",
+          "voice": "The voice of spoken answers."
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "credits": {
+        "name": "Credits left"
+      },
+      "used_today": {
+        "name": "Credits used today"
+      }
+    }
+  },
+  "exceptions": {
+    "auth_failed": {
+      "message": "The connection to your HyperNoesis account was lost. Sign in again."
+    },
+    "cannot_connect": {
+      "message": "HyperNoesis is not answering right now. Try again in a moment."
+    },
+    "no_credits": {
+      "message": "Your HyperNoesis credits have run out."
+    },
+    "daily_limit": {
+      "message": "The daily limit of your HyperNoesis account is reached."
+    },
+    "rate_limit": {
+      "message": "Too many requests to HyperNoesis. Try again in a moment."
+    }
+  },
+  "issues": {
+    "no_credits": {
+      "title": "HyperNoesis credits have run out",
+      "description": "Your voice assistant cannot answer until you add credits to your HyperNoesis account. This message goes away by itself after the next request that works."
+    }
+  }
+}

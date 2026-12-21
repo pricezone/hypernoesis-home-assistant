@@ -1,0 +1,82 @@
+{
+  "config": {
+    "step": {
+      "pick_implementation": {
+        "title": "Διάλεξε τρόπο σύνδεσης"
+      },
+      "reauth_confirm": {
+        "title": "Σύνδεσε ξανά το HyperNoesis",
+        "description": "Η σύνδεση με τον λογαριασμό σου στο HyperNoesis σταμάτησε να λειτουργεί. Συνδέσου ξανά για να συνεχίσει να δουλεύει ο φωνητικός βοηθός σου."
+      }
+    },
+    "abort": {
+      "already_configured": "Αυτός ο λογαριασμός HyperNoesis είναι ήδη συνδεδεμένος.",
+      "wrong_account": "Συνδέθηκες με άλλον λογαριασμό HyperNoesis. Συνδέσου με τον λογαριασμό που ήταν συνδεδεμένος πριν ή αφαίρεσε την ενσωμάτωση και πρόσθεσέ τη ξανά.",
+      "reauth_successful": "Το HyperNoesis συνδέθηκε ξανά.",
+      "invalid_auth": "Το HyperNoesis δεν δέχτηκε τη σύνδεση. Δοκίμασε ξανά.",
+      "cannot_connect": "Δεν ήταν δυνατή η επικοινωνία με το HyperNoesis. Έλεγξε τη σύνδεση στο διαδίκτυο και δοκίμασε ξανά.",
+      "missing_configuration": "Η ενσωμάτωση δεν έχει εγκατασταθεί σωστά. Εγκατάστησέ τη ξανά και δοκίμασε πάλι.",
+      "authorize_url_timeout": "Η προετοιμασία της σύνδεσης άργησε πολύ. Δοκίμασε ξανά.",
+      "no_url_available": "Το Home Assistant δεν έχει διεύθυνση για να επιστρέψεις μετά τη σύνδεση.",
+      "oauth_error": "Το HyperNoesis έστειλε απάντηση που το Home Assistant δεν μπορεί να χρησιμοποιήσει.",
+      "oauth_failed": "Η σύνδεση με το HyperNoesis δεν ολοκληρώθηκε. Δοκίμασε ξανά.",
+      "oauth_timeout": "Η σύνδεση άργησε πολύ. Δοκίμασε ξανά.",
+      "oauth_unauthorized": "Το HyperNoesis αρνήθηκε τη σύνδεση.",
+      "oauth_implementation_unavailable": "Η σύνδεση δεν είναι διαθέσιμη αυτή τη στιγμή. Δοκίμασε αργότερα.",
+      "user_rejected_authorize": "Η σύνδεση ακυρώθηκε: {error}"
+    },
+    "create_entry": {
+      "default": "Ο λογαριασμός σου στο HyperNoesis συνδέθηκε."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Ρυθμίσεις HyperNoesis Voice",
+        "data": {
+          "llm_hass_api": "Έλεγχος του Home Assistant",
+          "instructions": "Επιπλέον οδηγίες",
+          "voice": "Φωνή"
+        },
+        "data_description": {
+          "llm_hass_api": "Επιτρέπει στον βοηθό να ελέγχει και να διαβάζει τις συσκευές που έχεις κάνει ορατές στο Assist. Άφησέ το κενό για έναν βοηθό που μόνο συζητά.",
+          "instructions": "Προαιρετικό. Ό,τι πρέπει να ξέρει ο βοηθός για το σπίτι σου ή για το πώς θέλεις τις απαντήσεις.",
+          "voice": "Η φωνή με την οποία μιλά ο βοηθός."
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "credits": {
+        "name": "Υπόλοιπο μονάδων"
+      },
+      "used_today": {
+        "name": "Μονάδες σήμερα"
+      }
+    }
+  },
+  "exceptions": {
+    "auth_failed": {
+      "message": "Χάθηκε η σύνδεση με τον λογαριασμό σου στο HyperNoesis. Συνδέσου ξανά."
+    },
+    "cannot_connect": {
+      "message": "Το HyperNoesis δεν απαντά αυτή τη στιγμή. Δοκίμασε ξανά σε λίγο."
+    },
+    "no_credits": {
+      "message": "Τελείωσαν οι μονάδες σου στο HyperNoesis."
+    },
+    "daily_limit": {
+      "message": "Έφτασες το ημερήσιο όριο του λογαριασμού σου στο HyperNoesis."
+    },
+    "rate_limit": {
+      "message": "Πάρα πολλά αιτήματα προς το HyperNoesis. Δοκίμασε ξανά σε λίγο."
+    }
+  },
+  "issues": {
+    "no_credits": {
+      "title": "Τελείωσαν οι μονάδες σου στο HyperNoesis",
+      "description": "Ο φωνητικός βοηθός σου δεν μπορεί να απαντήσει μέχρι να προσθέσεις μονάδες στον λογαριασμό σου στο HyperNoesis. Το μήνυμα φεύγει μόνο του μετά το επόμενο αίτημα που θα πετύχει."
+    }
+  }
+}
