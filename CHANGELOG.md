@@ -3,7 +3,7 @@
 All notable changes to this integration are listed here. Versions follow
 [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## 0.2.0 - beta
 
 For HyperNoesis Home Control, the servers HyperNoesis runs Home Assistant on.
 A Home Assistant of your own behaves as before.
