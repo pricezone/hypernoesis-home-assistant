@@ -3,6 +3,13 @@
 All notable changes to this integration are listed here. Versions follow
 [Semantic Versioning](https://semver.org/).
 
+## 0.2.2 - beta
+
+- A new Home Control server takes its public address as Home Assistant's
+  external URL from the provision file, once.
+- A place (time zone, country, language, currency) this server cannot use is
+  dropped with a warning; the server still links itself.
+
 ## 0.2.1 - beta
 
 - A new Home Control server takes its owner's time zone, country, language

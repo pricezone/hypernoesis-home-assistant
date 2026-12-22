@@ -60,6 +60,7 @@ def write_provision(
     restore: str | None = None,
     enabled: bool = True,
     locale: dict[str, str] | None = None,
+    external_url: str | None = None,
 ) -> None:
     """Write a provision file as HyperNoesis leaves it."""
     path.write_text(
@@ -76,6 +77,7 @@ def write_provision(
                 "backup": {"password": PASSWORD, "enabled": enabled},
                 "restore": {"backupId": restore} if restore else None,
                 **({"locale": locale} if locale else {}),
+                **({"externalUrl": external_url} if external_url else {}),
             }
         ),
         encoding="utf-8",
@@ -319,10 +321,30 @@ async def test_applied_file_keeps_the_persons_place(
     assert hass.config.country != "GR"
 
 
-def test_unknown_time_zone_is_refused(provision_path: Path) -> None:
-    """A file with a time zone that does not exist is not used."""
+def test_unknown_time_zone_drops_only_the_place(provision_path: Path) -> None:
+    """A place this server cannot use is dropped; the sign-in still links it."""
     write_provision(provision_path, locale={"timeZone": "Mars/Olympus"})
-    assert read_provision(provision_path) is None
+    provision = read_provision(provision_path)
+    assert provision is not None
+    assert provision.locale is None
+
+
+def test_external_url_must_be_https(provision_path: Path) -> None:
+    """Only an https address of reasonable length is taken."""
+    write_provision(provision_path, external_url="http://abc.hypernoesis.app")
+    provision = read_provision(provision_path)
+    assert provision is not None
+    assert provision.locale is None
+
+
+async def test_first_start_takes_the_servers_address(
+    hass: HomeAssistant, api: AiohttpClientMocker, provision_path: Path
+) -> None:
+    """The server's public address becomes Home Assistant's external URL."""
+    write_provision(provision_path, external_url="https://abc.hypernoesis.app/")
+    await start(hass)
+
+    assert hass.config.external_url == "https://abc.hypernoesis.app"
 
 
 def test_locale_is_optional(provision_path: Path) -> None:

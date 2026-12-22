@@ -76,6 +76,7 @@ _LOCALE: Final = vol.Schema(
 )
 # The file's names, then the core configuration's.
 _LOCALE_KEYS: Final = (
+    ("externalUrl", "external_url"),
     ("timeZone", "time_zone"),
     ("country", "country"),
     ("language", "language"),
@@ -100,7 +101,10 @@ PROVISION_SCHEMA: Final = vol.Schema(
                 vol.Required("enabled"): bool,
             }
         ),
-        vol.Optional("locale", default=None): vol.Any(None, _LOCALE),
+        # Checked apart (`_place`): a place this server cannot use is dropped,
+        # never the sign-in with it.
+        vol.Optional("locale", default=None): vol.Any(None, dict),
+        vol.Optional("externalUrl", default=None): vol.Any(None, str),
         vol.Optional("restore", default=None): vol.Any(
             None,
             vol.Schema(
@@ -165,7 +169,7 @@ def read_provision(path: Path) -> Provision | None:
         backups_enabled=data["backup"]["enabled"],
         backup_password=data["backup"]["password"],
         restore_backup_id=restore["backupId"] if restore else None,
-        locale=dict(data["locale"]) if data["locale"] else None,
+        locale=_place(data["locale"], data["externalUrl"]),
     )
 
 
@@ -282,10 +286,32 @@ async def async_provision(hass: HomeAssistant) -> None:
     )
 
 
+def _place(
+    locale: dict[str, Any] | None, external_url: str | None
+) -> dict[str, str] | None:
+    """Return the usable part of the file's place, its external URL in it."""
+    place: dict[str, str] = {}
+    if locale:
+        try:
+            place.update(_LOCALE(locale))
+        except vol.Invalid as err:
+            LOGGER.warning("The provision file's place is not used: %s", err)
+    if external_url is not None:
+        try:
+            url = cv.url(external_url)
+        except vol.Invalid:
+            url = None
+        if url is not None and url.startswith("https://") and len(url) <= 200:
+            place["externalUrl"] = url.rstrip("/")
+        else:
+            LOGGER.warning("The provision file's external URL is not used")
+    return place or None
+
+
 async def _async_apply_locale(
     hass: HomeAssistant, locale: dict[str, str] | None
 ) -> None:
-    """Set the server's time zone, country, language and currency, once.
+    """Set the server's address, time zone, country, language and currency, once.
 
     Only with a file not applied yet: afterwards they are the person's to
     change, and a restore brings back the ones they chose.
