@@ -215,8 +215,10 @@ async def async_provision(hass: HomeAssistant) -> None:
     import itself runs once the integration is set up (a flow that creates
     an entry sets it up, which waits for the integration).
     """
-    await async_apply_carried_token(hass)
     provision = await hass.async_add_executor_job(read_provision, PROVISION_PATH)
+    if provision is not None:
+        _mark_home_control(hass, provision.instance_id)
+    await async_apply_carried_token(hass)
     if provision is None:
         return
     if await hass.async_add_executor_job(
@@ -256,6 +258,21 @@ async def async_provision(hass: HomeAssistant) -> None:
     hass.async_create_task(
         _async_import(hass, provision, token), "hypernoesis provision"
     )
+
+
+def _mark_home_control(hass: HomeAssistant, instance_id: str) -> None:
+    """Make the entry this server's, on every start.
+
+    A server restored from another server's backup gets that server's entry
+    back, marked with the other instance: the import, which would mark it,
+    already ran before the restore.
+    """
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        if entry.data.get(CONF_HOME_CONTROL) != instance_id:
+            LOGGER.info("The entry is marked as this Home Control server's")
+            hass.config_entries.async_update_entry(
+                entry, data={**entry.data, CONF_HOME_CONTROL: instance_id}
+            )
 
 
 async def _async_import(

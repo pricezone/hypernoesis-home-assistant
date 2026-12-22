@@ -227,7 +227,7 @@ async def test_existing_entry_keeps_its_sign_in(
     provision_path: Path,
     config_entry: MockConfigEntry,
 ) -> None:
-    """A server restored from another's backup keeps the entry it brought back.
+    """An entry already there when the file is first read keeps its sign-in.
 
     The file's token may be spent, so it is neither refreshed nor used; the
     entry is marked as this Home Control server's.
@@ -241,6 +241,45 @@ async def test_existing_entry_keeps_its_sign_in(
     assert config_entry.data[CONF_HOME_CONTROL] == INSTANCE_ID
     assert calls(api, "POST", TOKEN_URL) == []
     assert await exists(hass, applied_marker(hass, PROVISION_ID))
+
+
+async def test_restored_entry_of_another_server_is_marked_again(
+    hass: HomeAssistant,
+    api: AiohttpClientMocker,
+    provision_path: Path,
+    backups_dir: Path,
+    config_entry: MockConfigEntry,
+) -> None:
+    """A replacement server, after the restore of the old server's backup.
+
+    The import already ran (its marker is in backups/), and the restored entry
+    names the old instance: the start marks it as this server's again, the
+    carried sign-in replaces the restored one and the backup agent is back.
+    """
+    write_provision(provision_path)
+    await hass.async_add_executor_job(touch, applied_marker(hass, PROVISION_ID))
+    newer = {
+        **config_entry.data["token"],
+        "access_token": "access-new",
+        "expires_at": config_entry.data["token"]["expires_at"] + 600,
+    }
+    await hass.async_add_executor_job(
+        write_carried_token,
+        backups_dir / TOKEN_CARRY_FILE,
+        config_entry.unique_id,
+        newer,
+    )
+    config_entry.add_to_hass(hass)
+    hass.config_entries.async_update_entry(
+        config_entry, data={**config_entry.data, CONF_HOME_CONTROL: "instance-old"}
+    )
+    await start(hass)
+
+    assert entries(hass) == [config_entry]
+    assert config_entry.data[CONF_HOME_CONTROL] == INSTANCE_ID
+    assert config_entry.data["token"]["access_token"] == "access-new"
+    assert AGENT_ID in hass.data[DATA_MANAGER].backup_agents
+    assert calls(api, "POST", TOKEN_URL) == []
 
 
 async def test_applied_file_is_not_read_again(
