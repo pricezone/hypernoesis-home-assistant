@@ -37,13 +37,19 @@
         "data": {
           "llm_hass_api": "Control Home Assistant",
           "instructions": "Extra instructions",
-          "voice": "Voice"
+          "voice": "Voice",
+          "remote_control": "Control from /voice"
         },
         "data_description": {
           "llm_hass_api": "Lets the assistant control and read the devices you exposed to Assist. Leave it empty for an assistant that only talks.",
           "instructions": "Optional. Anything the assistant should know about your home or how you like answers.",
-          "voice": "The voice of spoken answers."
+          "voice": "The voice of spoken answers.",
+          "remote_control": "Lets you control the devices you exposed to Assist from a voice call at hypernoesis.ai/voice, also when you are away. The calls pass through relay.hypernoesis.eu, which stores nothing. Locks, alarms, garage doors, gates and doors can never be reached this way."
         }
+      },
+      "homes": {
+        "title": "Homes of the rooms",
+        "description": "If your devices are in more than one home, write the home each room is in, for example Home or Summer house. Rooms of the same home get the same name. With one name for all rooms, nothing changes."
       }
     }
   },
@@ -88,6 +94,14 @@
     "no_credits": {
       "title": "HyperNoesis credits have run out",
       "description": "Your voice assistant cannot answer until you add credits to your HyperNoesis account. This message goes away by itself after the next request that works."
+    },
+    "relay_replaced": {
+      "title": "Control from /voice moved to another Home Assistant",
+      "description": "Another Home Assistant connected to the same HyperNoesis account turned on control from /voice, so this one stopped. To control this home from /voice again, open the options of HyperNoesis Voice here and save them. The other Home Assistant then stops."
+    },
+    "relay_disconnected": {
+      "title": "Control from /voice was disconnected",
+      "description": "This home was disconnected from control from /voice in your HyperNoesis account. To connect it again, open the options of HyperNoesis Voice and save them with control from /voice turned on."
     }
   }
 }

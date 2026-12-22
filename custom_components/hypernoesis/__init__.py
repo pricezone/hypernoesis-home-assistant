@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -17,7 +17,16 @@ from .api import (
     Voice,
     no_credits_issue_id,
 )
-from .const import CONF_BASE_URL, CONF_PIPELINE_CREATED, DEFAULT_BASE_URL, DOMAIN
+from .const import (
+    CONF_AREA_HOMES,
+    CONF_BASE_URL,
+    CONF_PIPELINE_CREATED,
+    CONF_RELAY_STOPPED,
+    CONF_REMOTE_CONTROL,
+    DEFAULT_BASE_URL,
+    DOMAIN,
+    LOGGER,
+)
 from .coordinator import HyperNoesisCoordinator
 from .oauth import (
     HyperNoesisImplementation,
@@ -25,6 +34,13 @@ from .oauth import (
     async_warn_base_url,
 )
 from .pipeline import async_create_pipeline
+from .relay import (
+    HyperNoesisRelay,
+    async_create_relay_issue,
+    async_delete_relay_issues,
+    relay_url_from_environment,
+)
+from .remote import async_disable_remote_api, async_enable_remote_api
 
 PLATFORMS = [Platform.CONVERSATION, Platform.SENSOR, Platform.STT, Platform.TTS]
 
@@ -36,6 +52,7 @@ class HyperNoesisData:
     client: HyperNoesisClient
     coordinator: HyperNoesisCoordinator
     voices: list[Voice]
+    relay: HyperNoesisRelay | None = None
 
 
 type HyperNoesisConfigEntry = ConfigEntry[HyperNoesisData]
@@ -84,13 +101,53 @@ async def async_setup_entry(hass: HomeAssistant, entry: HyperNoesisConfigEntry) 
         hass.config_entries.async_update_entry(
             entry, data={**entry.data, CONF_PIPELINE_CREATED: True}
         )
+
+    _async_start_relay(hass, entry)
     return True
+
+
+@callback
+def _async_start_relay(hass: HomeAssistant, entry: HyperNoesisConfigEntry) -> None:
+    """Connect to the relay when control from /voice is on."""
+    if not entry.options.get(CONF_REMOTE_CONTROL):
+        async_delete_relay_issues(hass, entry.entry_id)
+        return
+    if stopped := entry.options.get(CONF_RELAY_STOPPED):
+        # Stopped by the relay; saving the options connects again.
+        async_create_relay_issue(hass, entry.entry_id, stopped)
+        return
+    try:
+        url = relay_url_from_environment()
+    except ValueError:
+        LOGGER.error(
+            "Control from /voice is off: the relay address in "
+            "HYPERNOESIS_RELAY_URL must use wss, except for localhost"
+        )
+        return
+    api = async_enable_remote_api(
+        hass, entry.entry_id, entry.options.get(CONF_AREA_HOMES, {})
+    )
+    relay = HyperNoesisRelay(
+        hass,
+        entry,
+        entry.runtime_data.client,
+        api,
+        url=url,
+        token_expires_at=lambda: entry.data.get("token", {}).get("expires_at"),
+    )
+    entry.runtime_data.relay = relay
+    relay.async_start()
 
 
 async def async_unload_entry(
     hass: HomeAssistant, entry: HyperNoesisConfigEntry
 ) -> bool:
     """Unload a config entry."""
+    if (relay := entry.runtime_data.relay) is not None:
+        # Turning control from /voice off closes the connection at once.
+        await relay.async_stop()
+        entry.runtime_data.relay = None
+    async_disable_remote_api(hass, entry.entry_id)
     if unloaded := await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         ir.async_delete_issue(hass, DOMAIN, no_credits_issue_id(entry.entry_id))
     return unloaded
@@ -100,6 +157,7 @@ async def async_remove_entry(
     hass: HomeAssistant, entry: HyperNoesisConfigEntry
 ) -> None:
     """Tell the server to forget the sign-in of a removed entry."""
+    async_delete_relay_issues(hass, entry.entry_id)
     if refresh_token := entry.data.get("token", {}).get("refresh_token"):
         await async_revoke_refresh_token(
             hass, entry.data.get(CONF_BASE_URL, DEFAULT_BASE_URL), refresh_token

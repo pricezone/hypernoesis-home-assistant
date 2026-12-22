@@ -6,11 +6,14 @@ from typing import TYPE_CHECKING, Any
 from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.core import HomeAssistant
 
+from .const import CONF_RELAY_STOPPED, CONF_REMOTE_CONTROL
+
 if TYPE_CHECKING:
     from . import HyperNoesisConfigEntry
 
 TO_REDACT = {
     "access_token",
+    "area_homes",
     "instructions",
     "name",
     "refresh_token",
@@ -32,6 +35,11 @@ async def async_get_config_entry_diagnostics(
             "account": asdict(account) if account else None,
             "last_update_success": data.coordinator.last_update_success,
             "voices": len(data.voices),
+            "remote_control": {
+                "enabled": bool(entry.options.get(CONF_REMOTE_CONTROL)),
+                "stopped_by_relay": entry.options.get(CONF_RELAY_STOPPED),
+                "relay": data.relay.async_diagnostics() if data.relay else None,
+            },
         },
         TO_REDACT,
     )

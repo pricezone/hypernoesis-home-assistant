@@ -336,6 +336,14 @@ class HyperNoesisClient:
             self._async_delete_no_credits_issue()
         return response
 
+    async def token(self, refused: str | None = None) -> str:
+        """Return a valid access token, replacing the one given first.
+
+        Raises HyperNoesisAuthError, and starts reauth, when the sign-in is
+        gone; HyperNoesisError when the token could not be refreshed now.
+        """
+        return await self._token(refused)
+
     async def _token(self, refused: str | None) -> str:
         """Return a valid access token, replacing the one that was refused."""
         try:

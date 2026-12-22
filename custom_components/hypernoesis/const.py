@@ -25,6 +25,10 @@ CONF_BASE_URL: Final = "base_url"
 CONF_PIPELINE_CREATED: Final = "pipeline_created"
 CONF_INSTRUCTIONS: Final = "instructions"
 CONF_VOICE: Final = "voice"
+CONF_REMOTE_CONTROL: Final = "remote_control"
+CONF_AREA_HOMES: Final = "area_homes"
+# Set when the relay stopped this home for good; saving the options clears it.
+CONF_RELAY_STOPPED: Final = "relay_stopped"
 
 DEFAULT_LLM_HASS_API: Final = ["assist"]
 
@@ -32,3 +36,12 @@ SUPPORTED_LANGUAGES: Final = ["el", "en"]
 PIPELINE_NAME: Final = "HyperNoesis"
 
 ISSUE_NO_CREDITS: Final = "no_credits"
+ISSUE_RELAY_REPLACED: Final = "relay_replaced"
+ISSUE_RELAY_DISCONNECTED: Final = "relay_disconnected"
+
+# Control from /voice: the home keeps a connection out to the relay, which
+# passes the tool calls of a voice call in and the results back out.
+DEFAULT_RELAY_URL: Final = "wss://relay.hypernoesis.eu/v1/home"
+# A developer who runs a test relay sets this.
+RELAY_URL_ENV: Final = "HYPERNOESIS_RELAY_URL"
+REMOTE_API_ID: Final = "hypernoesis_remote"
