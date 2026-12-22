@@ -3,6 +3,12 @@
 All notable changes to this integration are listed here. Versions follow
 [Semantic Versioning](https://semver.org/).
 
+## 0.2.1 - beta
+
+- A new Home Control server takes its owner's time zone, country, language
+  and currency from the provision file on its first start; after that they
+  are the owner's to change.
+
 ## 0.2.0 - beta
 
 For HyperNoesis Home Control, the servers HyperNoesis runs Home Assistant on.
