@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from http import HTTPStatus
 import json
 from typing import Any
+from urllib.parse import quote
 
 from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout, FormData
 
@@ -73,6 +74,16 @@ class Account:
     credits: float
     daily_limit: float
     used_today: float
+    # True when the account runs a Home Control server with its backups on.
+    home_control_backups: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class StoredBackup:
+    """A backup kept by HyperNoesis, with the metadata Home Assistant sent."""
+
+    backup_id: str
+    metadata: dict[str, Any]
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +92,19 @@ class Voice:
 
     voice_id: str
     name: str
+
+
+def _home_control_backups(value: Any) -> bool:
+    """Return whether /me says the Home Control backups are on."""
+    return isinstance(value, dict) and value.get("backups") is True
+
+
+def _url(data: dict[str, Any], key: str) -> str:
+    """Return an https address from an answer."""
+    url = data.get(key)
+    if not isinstance(url, str) or not url.startswith("https://"):
+        raise HyperNoesisError("invalid_response")
+    return url
 
 
 def no_credits_issue_id(entry_id: str) -> str:
@@ -177,6 +201,7 @@ class HyperNoesisClient:
                 credits=float(data["credits"]),
                 daily_limit=float(data.get("dailyLimit") or 0),
                 used_today=float(data.get("usedToday") or 0),
+                home_control_backups=_home_control_backups(data.get("homeControl")),
             )
         except (KeyError, TypeError, ValueError) as err:
             raise HyperNoesisError("invalid_response") from err
@@ -185,6 +210,49 @@ class HyperNoesisClient:
         else:
             self._async_create_no_credits_issue()
         return account
+
+    async def backups(self) -> list[StoredBackup]:
+        """Return the backups HyperNoesis keeps for this account."""
+        data = await self._json("GET", "/backups")
+        backups = data.get("backups")
+        if not isinstance(backups, list):
+            raise HyperNoesisError("invalid_response")
+        return [
+            StoredBackup(backup_id=str(backup["backupId"]), metadata=backup["metadata"])
+            for backup in backups
+            if isinstance(backup, dict)
+            and backup.get("backupId")
+            and isinstance(backup.get("metadata"), dict)
+        ]
+
+    async def backup_upload_url(
+        self, backup_id: str, size: int, md5: str, metadata: dict[str, Any]
+    ) -> str:
+        """Return where to send a backup of this size and MD5 (base64)."""
+        data = await self._json(
+            "POST",
+            "/backups",
+            json_body={
+                "backupId": backup_id,
+                "size": size,
+                "md5": md5,
+                "metadata": metadata,
+            },
+        )
+        return _url(data, "uploadUrl")
+
+    async def backup_complete(self, backup_id: str) -> None:
+        """Tell HyperNoesis the backup was sent in full."""
+        await self._json("POST", f"/backups/{quote(backup_id, safe='')}/complete")
+
+    async def backup_download_url(self, backup_id: str) -> str:
+        """Return where to fetch a backup from."""
+        data = await self._json("GET", f"/backups/{quote(backup_id, safe='')}")
+        return _url(data, "downloadUrl")
+
+    async def backup_delete(self, backup_id: str) -> None:
+        """Delete a backup HyperNoesis keeps."""
+        await self._json("DELETE", f"/backups/{quote(backup_id, safe='')}")
 
     async def voices(self) -> list[Voice]:
         """Return the voices, the default one first."""

@@ -24,7 +24,8 @@
       "oauth_timeout": "Η σύνδεση άργησε πολύ. Δοκίμασε ξανά.",
       "oauth_unauthorized": "Το HyperNoesis αρνήθηκε τη σύνδεση.",
       "oauth_implementation_unavailable": "Η σύνδεση δεν είναι διαθέσιμη αυτή τη στιγμή. Δοκίμασε αργότερα.",
-      "user_rejected_authorize": "Η σύνδεση ακυρώθηκε: {error}"
+      "user_rejected_authorize": "Η σύνδεση ακυρώθηκε: {error}",
+      "provisioned": "Ο server Έλεγχος σπιτιού συνδέθηκε με τον λογαριασμό σας στο HyperNoesis."
     },
     "create_entry": {
       "default": "Ο λογαριασμός σου στο HyperNoesis συνδέθηκε."

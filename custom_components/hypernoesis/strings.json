@@ -24,7 +24,8 @@
       "oauth_timeout": "The sign-in took too long. Please try again.",
       "oauth_unauthorized": "HyperNoesis refused the sign-in.",
       "oauth_implementation_unavailable": "The sign-in is not available right now. Please try again later.",
-      "user_rejected_authorize": "The sign-in was cancelled: {error}"
+      "user_rejected_authorize": "The sign-in was cancelled: {error}",
+      "provisioned": "The Home Control server is linked to your HyperNoesis account."
     },
     "create_entry": {
       "default": "Your HyperNoesis account is connected."

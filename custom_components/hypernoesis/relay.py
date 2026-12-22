@@ -24,6 +24,7 @@ from aiohttp import (
     WSMsgType,
     WSServerHandshakeError,
 )
+import voluptuous as vol
 from yarl import URL
 
 from homeassistant.components import conversation
@@ -62,6 +63,7 @@ from .const import (
     LOGGER,
     RELAY_URL_ENV,
 )
+from .home_rpc import PLATFORM_METHODS, PlatformRequestError, async_handle_platform
 from .oauth import LOCAL_HOSTS
 from .remote import RemoteControlAPI, RemoteToolError
 from .text import truncate_utf16
@@ -540,8 +542,11 @@ class HyperNoesisRelay:
             await self._async_send(ws, response)
 
     async def _async_run_request(self, message: dict[str, Any]) -> Any:
-        """Run a tool call and return its result as JSON data."""
-        if message.get("method") != "tool":
+        """Run a tool call or a platform request and return its result."""
+        method = message.get("method")
+        if isinstance(method, str) and method in PLATFORM_METHODS:
+            return await self._async_run_platform(method, message.get("params"))
+        if method != "tool":
             raise RemoteToolError(CODE_UNKNOWN_METHOD, "Only tool calls are answered.")
         params = message.get("params")
         if not isinstance(params, dict):
@@ -583,6 +588,21 @@ class HyperNoesisRelay:
         if len(encoded.encode()) > MAX_RESULT_BYTES:
             raise RemoteToolError(CODE_TOO_LARGE, "The result is too large.")
         return json.loads(encoded)
+
+    async def _async_run_platform(self, method: str, params: Any) -> dict[str, Any]:
+        """Run a request of the HyperNoesis platform (the instance page)."""
+        if params is None:
+            params = {}
+        if not isinstance(params, dict):
+            raise RemoteToolError(CODE_INVALID_REQUEST, "The request has no params.")
+        try:
+            return await async_handle_platform(
+                self.hass, self.entry, method, params, self._async_schedule_update
+            )
+        except vol.Invalid as err:
+            raise RemoteToolError(CODE_INVALID_ARGUMENTS, str(err)) from err
+        except PlatformRequestError as err:
+            raise RemoteToolError(CODE_FAILED, str(err)) from err
 
     async def _async_payload(self) -> dict[str, Any]:
         """Return the tools, the prompt and the language of the home."""

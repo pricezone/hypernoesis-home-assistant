@@ -86,6 +86,17 @@ class Connection:
         assert response["id"] == request_id
         return response
 
+    async def platform(
+        self, request_id: str, method: str, params: Any
+    ) -> dict[str, Any]:
+        """Send a request of the platform and return the response."""
+        await self.ws.send_json(
+            {"type": "request", "id": request_id, "method": method, "params": params}
+        )
+        response = await self.next("response")
+        assert response["id"] == request_id
+        return response
+
 
 class FakeRelay:
     """A relay that accepts the home, records what it sends and can close it."""
@@ -226,7 +237,7 @@ async def test_hello(
     assert connection.headers["Authorization"] == "Bearer access-1"
     assert connection.headers["User-Agent"] == USER_AGENT
     assert hello["protocol"] == 1
-    assert hello["integration"] == "0.1.0"
+    assert hello["integration"] == "0.2.0"
     assert hello["homeAssistant"] == HA_VERSION
     assert hello["language"] == "en"
     names = {tool["name"] for tool in hello["tools"]}
@@ -677,3 +688,53 @@ def test_token_expiry() -> None:
     assert token_expiry("access-1") is None
     assert token_expiry("a.!!!.c") is None
     assert token_expiry("a." + base64.urlsafe_b64encode(b"[1]").decode() + ".c") is None
+
+
+async def test_platform_areas(
+    hass: HomeAssistant,
+    home: Home,
+    connected: Connection,
+    setup_integration: MockConfigEntry,
+) -> None:
+    """The instance page lists the rooms and names the home of one."""
+    listed = await connected.platform("p-1", "areas.get", {})
+    areas = {area["name"]: area for area in listed["result"]["areas"]}
+    assert listed["result"]["defaultHome"] == "Home"
+    assert areas["Kitchen"] == {
+        "areaId": home.kitchen.id,
+        "name": "Kitchen",
+        "home": "Home",
+    }
+
+    named = await connected.platform(
+        "p-2", "areas.set", {"areaId": home.kitchen.id, "home": " Cottage "}
+    )
+    areas = {area["name"]: area for area in named["result"]["areas"]}
+    assert areas["Kitchen"]["home"] == "Cottage"
+    assert setup_integration.options[CONF_AREA_HOMES] == {home.kitchen.id: "Cottage"}
+    # The voice agent's list of devices names the homes now.
+    update = await connected.next("update")
+    assert "Cottage" in update["prompt"]
+
+    await connected.platform(
+        "p-3", "areas.set", {"areaId": home.kitchen.id, "home": ""}
+    )
+    assert setup_integration.options[CONF_AREA_HOMES] == {}
+
+
+async def test_platform_refusals(
+    hass: HomeAssistant, home: Home, connected: Connection
+) -> None:
+    """Bad platform requests get errors, and nothing changes."""
+    unknown_room = await connected.platform(
+        "p-1", "areas.set", {"areaId": "nowhere", "home": "Cottage"}
+    )
+    assert unknown_room["error"]["code"] == "tool.failed"
+    too_long = await connected.platform(
+        "p-2", "areas.set", {"areaId": home.kitchen.id, "home": "x" * 51}
+    )
+    assert too_long["error"]["code"] == "tool.invalid_arguments"
+    not_a_dict = await connected.platform("p-3", "areas.get", ["x"])
+    assert not_a_dict["error"]["code"] == "request.invalid"
+    no_backups = await connected.platform("p-4", "backup.restore", {"backupId": "b"})
+    assert no_backups["error"]["code"] == "tool.failed"

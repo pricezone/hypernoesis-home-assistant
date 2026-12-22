@@ -21,6 +21,9 @@ OAUTH_RESOURCE: Final = "https://www.hypernoesis.ai/api/v1/assist"
 
 WEBSITE_URL: Final = "https://www.hypernoesis.ai"
 
+# A token this close to its end is refreshed before it is used.
+TOKEN_MARGIN_SECONDS: Final = 60
+
 CONF_BASE_URL: Final = "base_url"
 CONF_PIPELINE_CREATED: Final = "pipeline_created"
 CONF_INSTRUCTIONS: Final = "instructions"
@@ -45,3 +48,6 @@ DEFAULT_RELAY_URL: Final = "wss://relay.hypernoesis.eu/v1/home"
 # A developer who runs a test relay sets this.
 RELAY_URL_ENV: Final = "HYPERNOESIS_RELAY_URL"
 REMOTE_API_ID: Final = "hypernoesis_remote"
+
+# Sent when an account's Home Control backups come or go.
+SIGNAL_BACKUP_AGENTS: Final = f"{DOMAIN}_backup_agents"

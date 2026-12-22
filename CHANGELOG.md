@@ -3,6 +3,25 @@
 All notable changes to this integration are listed here. Versions follow
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+For HyperNoesis Home Control, the servers HyperNoesis runs Home Assistant on.
+A Home Assistant of your own behaves as before.
+
+- A Home Control server links itself to its owner's account on its first
+  start, from a file HyperNoesis leaves in the container; control from /voice
+  is on there, since ordering the server is the consent to it.
+- Backups to HyperNoesis: a backup agent that stores Home Assistant's
+  encrypted automatic backups with HyperNoesis, available only while the
+  account's Home Control backups are on. The server backs up its settings
+  (not the history database) every night and keeps seven.
+- A server that replaces another restores the other's latest backup once.
+- The sign-in survives a restore: the current one is kept in the backups
+  folder, which a restore leaves alone, and replaces an older one restored
+  from a backup.
+- The Home Control page can list the rooms and name the home of each, switch
+  the backups on or off, and start a restore, through the relay.
+
 ## 0.1.0 - beta
 
 First beta.

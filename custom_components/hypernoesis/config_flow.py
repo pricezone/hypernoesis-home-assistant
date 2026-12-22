@@ -3,8 +3,10 @@
 from collections.abc import Mapping
 import logging
 from operator import attrgetter
+import time
 from typing import Any, override
 
+from aiohttp import ClientError, ClientResponseError
 import voluptuous as vol
 
 from homeassistant.config_entries import (
@@ -42,6 +44,7 @@ from .const import (
     DOMAIN,
     LOGGER,
     REMOTE_API_ID,
+    TOKEN_MARGIN_SECONDS,
 )
 from .oauth import (
     HyperNoesisImplementation,
@@ -147,6 +150,65 @@ class HyperNoesisFlowHandler(
             title=title,
             data=data,
             options={CONF_LLM_HASS_API: DEFAULT_LLM_HASS_API},
+        )
+
+    async def async_step_import(self, import_data: dict[str, Any]) -> ConfigFlowResult:
+        """Link a Home Control server with the sign-in HyperNoesis made for it.
+
+        The file can be older than an hour (a server kept in stock), so an
+        expired token is refreshed first. An entry of the same account keeps
+        its own token when that one is newer: after a restore, the carried
+        token is already in it.
+        """
+        token: dict[str, Any] = dict(import_data["token"])
+        implementation = HyperNoesisImplementation(self.hass, DEFAULT_BASE_URL)
+        if float(token["expires_at"]) < time.time() + TOKEN_MARGIN_SECONDS:
+            try:
+                token = await implementation.async_refresh_token(token)
+            except ClientResponseError:
+                return self.async_abort(reason="invalid_auth")
+            except ClientError, TimeoutError:
+                return self.async_abort(reason="cannot_connect")
+
+        access_token = str(token["access_token"])
+
+        async def get_token(refused: str | None) -> str:
+            return access_token
+
+        client = HyperNoesisClient(
+            self.hass, async_get_clientsession(self.hass), DEFAULT_BASE_URL, get_token
+        )
+        try:
+            account = await client.me()
+        except HyperNoesisAuthError:
+            return self.async_abort(reason="invalid_auth")
+        except HyperNoesisError:
+            return self.async_abort(reason="cannot_connect")
+
+        await self.async_set_unique_id(account.user_id)
+        if (entry := self._async_current_entry_for_unique_id()) is not None:
+            current = entry.data.get("token", {})
+            if float(current.get("expires_at", 0)) < float(token["expires_at"]):
+                self.hass.config_entries.async_update_entry(
+                    entry, data={**entry.data, "token": token}
+                )
+            return self.async_abort(reason="provisioned")
+        return self.async_create_entry(
+            title="HyperNoesis",
+            data={"auth_implementation": DOMAIN, "token": token},
+            # The order of a Home Control server is the consent to control
+            # it from /voice.
+            options={
+                CONF_LLM_HASS_API: DEFAULT_LLM_HASS_API,
+                CONF_REMOTE_CONTROL: True,
+            },
+        )
+
+    @callback
+    def _async_current_entry_for_unique_id(self) -> ConfigEntry | None:
+        """Return the entry of the account in this flow, if there is one."""
+        return self.hass.config_entries.async_entry_for_domain_unique_id(
+            DOMAIN, self.unique_id or ""
         )
 
     @staticmethod
