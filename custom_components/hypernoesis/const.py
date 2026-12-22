@@ -32,6 +32,9 @@ CONF_REMOTE_CONTROL: Final = "remote_control"
 CONF_AREA_HOMES: Final = "area_homes"
 # Set when the relay stopped this home for good; saving the options clears it.
 CONF_RELAY_STOPPED: Final = "relay_stopped"
+# The Home Control instance an entry links: only such an entry keeps backups
+# with HyperNoesis and answers the platform's requests.
+CONF_HOME_CONTROL: Final = "home_control"
 
 DEFAULT_LLM_HASS_API: Final = ["assist"]
 
@@ -41,6 +44,7 @@ PIPELINE_NAME: Final = "HyperNoesis"
 ISSUE_NO_CREDITS: Final = "no_credits"
 ISSUE_RELAY_REPLACED: Final = "relay_replaced"
 ISSUE_RELAY_DISCONNECTED: Final = "relay_disconnected"
+ISSUE_RESTORE_FAILED: Final = "restore_failed"
 
 # Control from /voice: the home keeps a connection out to the relay, which
 # passes the tool calls of a voice call in and the results back out.

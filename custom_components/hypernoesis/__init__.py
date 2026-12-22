@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
@@ -19,6 +19,7 @@ from .api import (
     Voice,
     no_credits_issue_id,
 )
+from .backup import has_backups
 from .const import (
     CONF_AREA_HOMES,
     CONF_BASE_URL,
@@ -134,28 +135,32 @@ async def async_setup_entry(hass: HomeAssistant, entry: HyperNoesisConfigEntry) 
 
 @callback
 def _async_watch_backups(hass: HomeAssistant, entry: HyperNoesisConfigEntry) -> None:
-    """Tell the backup manager when the account's backup agent comes or goes."""
+    """Tell the backup manager when the account's backup agent comes or goes.
+
+    The manager lists the agents of loaded entries only, so it is told once
+    the entry is loaded, and again as it unloads.
+    """
     coordinator = entry.runtime_data.coordinator
-    had = coordinator.data is not None and coordinator.data.home_control_backups
+    had = has_backups(entry)
 
     @callback
     def changed() -> None:
         nonlocal had
-        has = coordinator.data is not None and coordinator.data.home_control_backups
+        has = has_backups(entry)
         if has != had:
             had = has
             async_dispatcher_send(hass, SIGNAL_BACKUP_AGENTS)
 
     @callback
-    def unloaded() -> None:
-        if had:
-            # After the unload, once the entry no longer counts as loaded.
-            hass.loop.call_soon(async_dispatcher_send, hass, SIGNAL_BACKUP_AGENTS)
+    def state_changed() -> None:
+        if had and entry.state in (
+            ConfigEntryState.LOADED,
+            ConfigEntryState.UNLOAD_IN_PROGRESS,
+        ):
+            async_dispatcher_send(hass, SIGNAL_BACKUP_AGENTS)
 
     entry.async_on_unload(coordinator.async_add_listener(changed))
-    entry.async_on_unload(unloaded)
-    if had:
-        async_dispatcher_send(hass, SIGNAL_BACKUP_AGENTS)
+    entry.async_on_unload(entry.async_on_state_change(state_changed))
 
 
 @callback

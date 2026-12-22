@@ -36,6 +36,7 @@ from .api import HyperNoesisAuthError, HyperNoesisClient, HyperNoesisError
 from .const import (
     CONF_AREA_HOMES,
     CONF_BASE_URL,
+    CONF_HOME_CONTROL,
     CONF_INSTRUCTIONS,
     CONF_REMOTE_CONTROL,
     CONF_VOICE,
@@ -52,6 +53,7 @@ from .oauth import (
     base_url_from_environment,
     base_url_host,
 )
+from .provision import INSTANCE_ID, async_write_carried_token
 from .remote import default_home_name
 
 
@@ -156,10 +158,21 @@ class HyperNoesisFlowHandler(
         """Link a Home Control server with the sign-in HyperNoesis made for it.
 
         The file can be older than an hour (a server kept in stock), so an
-        expired token is refreshed first. An entry of the same account keeps
-        its own token when that one is newer: after a restore, the carried
-        token is already in it.
+        expired token is refreshed first, and kept where a restore leaves it
+        before anything else can fail: the refresh spent the file's refresh
+        token. A server that already has an entry (restored from another
+        server's backup) keeps its own sign-in, which the carried token
+        brought up to date: the file's may be spent.
         """
+        instance_id = str(import_data[INSTANCE_ID])
+        if entries := self._async_current_entries(include_ignore=False):
+            entry = entries[0]
+            if entry.data.get(CONF_HOME_CONTROL) != instance_id:
+                self.hass.config_entries.async_update_entry(
+                    entry, data={**entry.data, CONF_HOME_CONTROL: instance_id}
+                )
+            return self.async_abort(reason="provisioned")
+
         token: dict[str, Any] = dict(import_data["token"])
         implementation = HyperNoesisImplementation(self.hass, DEFAULT_BASE_URL)
         if float(token["expires_at"]) < time.time() + TOKEN_MARGIN_SECONDS:
@@ -169,6 +182,7 @@ class HyperNoesisFlowHandler(
                 return self.async_abort(reason="invalid_auth")
             except ClientError, TimeoutError:
                 return self.async_abort(reason="cannot_connect")
+            await async_write_carried_token(self.hass, None, token)
 
         access_token = str(token["access_token"])
 
@@ -186,16 +200,13 @@ class HyperNoesisFlowHandler(
             return self.async_abort(reason="cannot_connect")
 
         await self.async_set_unique_id(account.user_id)
-        if (entry := self._async_current_entry_for_unique_id()) is not None:
-            current = entry.data.get("token", {})
-            if float(current.get("expires_at", 0)) < float(token["expires_at"]):
-                self.hass.config_entries.async_update_entry(
-                    entry, data={**entry.data, "token": token}
-                )
-            return self.async_abort(reason="provisioned")
         return self.async_create_entry(
             title="HyperNoesis",
-            data={"auth_implementation": DOMAIN, "token": token},
+            data={
+                "auth_implementation": DOMAIN,
+                "token": token,
+                CONF_HOME_CONTROL: instance_id,
+            },
             # The order of a Home Control server is the consent to control
             # it from /voice.
             options={

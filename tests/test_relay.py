@@ -20,6 +20,7 @@ from yarl import URL
 
 from custom_components.hypernoesis.const import (
     CONF_AREA_HOMES,
+    CONF_HOME_CONTROL,
     CONF_RELAY_STOPPED,
     CONF_REMOTE_CONTROL,
     DOMAIN,
@@ -690,6 +691,16 @@ def test_token_expiry() -> None:
     assert token_expiry("a." + base64.urlsafe_b64encode(b"[1]").decode() + ".c") is None
 
 
+INSTANCE_ID = "instance-1"
+
+
+def as_home_control(hass: HomeAssistant, entry: MockConfigEntry) -> None:
+    """Make the entry the one of a Home Control server."""
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, CONF_HOME_CONTROL: INSTANCE_ID}
+    )
+
+
 async def test_platform_areas(
     hass: HomeAssistant,
     home: Home,
@@ -697,7 +708,8 @@ async def test_platform_areas(
     setup_integration: MockConfigEntry,
 ) -> None:
     """The instance page lists the rooms and names the home of one."""
-    listed = await connected.platform("p-1", "areas.get", {})
+    as_home_control(hass, setup_integration)
+    listed = await connected.platform("p-1", "areas.get", {"instanceId": INSTANCE_ID})
     areas = {area["name"]: area for area in listed["result"]["areas"]}
     assert listed["result"]["defaultHome"] == "Home"
     assert areas["Kitchen"] == {
@@ -707,7 +719,9 @@ async def test_platform_areas(
     }
 
     named = await connected.platform(
-        "p-2", "areas.set", {"areaId": home.kitchen.id, "home": " Cottage "}
+        "p-2",
+        "areas.set",
+        {"instanceId": INSTANCE_ID, "areaId": home.kitchen.id, "home": " Cottage "},
     )
     areas = {area["name"]: area for area in named["result"]["areas"]}
     assert areas["Kitchen"]["home"] == "Cottage"
@@ -717,24 +731,67 @@ async def test_platform_areas(
     assert "Cottage" in update["prompt"]
 
     await connected.platform(
-        "p-3", "areas.set", {"areaId": home.kitchen.id, "home": ""}
+        "p-3",
+        "areas.set",
+        {"instanceId": INSTANCE_ID, "areaId": home.kitchen.id, "home": ""},
     )
     assert setup_integration.options[CONF_AREA_HOMES] == {}
 
 
 async def test_platform_refusals(
-    hass: HomeAssistant, home: Home, connected: Connection
+    hass: HomeAssistant,
+    home: Home,
+    connected: Connection,
+    setup_integration: MockConfigEntry,
 ) -> None:
     """Bad platform requests get errors, and nothing changes."""
+    as_home_control(hass, setup_integration)
     unknown_room = await connected.platform(
-        "p-1", "areas.set", {"areaId": "nowhere", "home": "Cottage"}
+        "p-1",
+        "areas.set",
+        {"instanceId": INSTANCE_ID, "areaId": "nowhere", "home": "Cottage"},
     )
-    assert unknown_room["error"]["code"] == "tool.failed"
+    assert unknown_room["error"]["code"] == "not_found"
     too_long = await connected.platform(
-        "p-2", "areas.set", {"areaId": home.kitchen.id, "home": "x" * 51}
+        "p-2",
+        "areas.set",
+        {"instanceId": INSTANCE_ID, "areaId": home.kitchen.id, "home": "x" * 51},
     )
     assert too_long["error"]["code"] == "tool.invalid_arguments"
     not_a_dict = await connected.platform("p-3", "areas.get", ["x"])
     assert not_a_dict["error"]["code"] == "request.invalid"
-    no_backups = await connected.platform("p-4", "backup.restore", {"backupId": "b"})
-    assert no_backups["error"]["code"] == "tool.failed"
+    no_backups = await connected.platform(
+        "p-4", "backup.restore", {"instanceId": INSTANCE_ID, "backupId": "b"}
+    )
+    assert no_backups["error"]["code"] == "backup.unavailable"
+    with patch("custom_components.hypernoesis.home_rpc.AGENT_WAIT_SECONDS", 0):
+        no_agent = await connected.platform(
+            "p-5", "backup.config", {"instanceId": INSTANCE_ID, "enabled": True}
+        )
+    assert no_agent["error"]["code"] == "backup.unavailable"
+    assert setup_integration.options.get(CONF_AREA_HOMES, {}) == {}
+
+
+async def test_platform_requests_need_this_home_control(
+    hass: HomeAssistant,
+    home: Home,
+    connected: Connection,
+    setup_integration: MockConfigEntry,
+) -> None:
+    """A Home Assistant of one's own, or another server, refuses them all."""
+    for method, params in (
+        ("areas.get", {}),
+        ("areas.set", {"areaId": home.kitchen.id, "home": "Cottage"}),
+        ("backup.config", {"enabled": True}),
+        ("backup.restore", {"backupId": "b"}),
+    ):
+        own = await connected.platform(
+            "p-1", method, {**params, "instanceId": INSTANCE_ID}
+        )
+        assert own["error"]["code"] == "home.other"
+    as_home_control(hass, setup_integration)
+    other = await connected.platform("p-2", "areas.get", {"instanceId": "instance-2"})
+    assert other["error"]["code"] == "home.other"
+    unnamed = await connected.platform("p-3", "areas.get", {})
+    assert unnamed["error"]["code"] == "home.other"
+    assert setup_integration.options.get(CONF_AREA_HOMES, {}) == {}

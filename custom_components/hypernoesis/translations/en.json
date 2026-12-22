@@ -103,6 +103,10 @@
     "relay_disconnected": {
       "title": "Control from /voice was disconnected",
       "description": "This home was disconnected from control from /voice in your HyperNoesis account. To connect it again, open the options of HyperNoesis Voice and save them with control from /voice turned on."
+    },
+    "restore_failed": {
+      "title": "The backup was not restored",
+      "description": "This Home Control server was set up to restore the backup of your earlier server, but the restore did not run. Your settings on this server are kept. To try again, choose the backup on your Home Control page on HyperNoesis and press Restore."
     }
   }
 }

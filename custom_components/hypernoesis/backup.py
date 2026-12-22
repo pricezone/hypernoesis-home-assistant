@@ -2,17 +2,25 @@
 
 Home Assistant makes the backups, encrypted with the password HyperNoesis
 gave the server (see provision.py); this agent only stores and fetches them,
-through short-lived addresses the HyperNoesis API hands out. It exists while
-the account's Home Control backups are on (/me), so a Home Assistant of one's
+through short-lived addresses the HyperNoesis API hands out. It exists for
+the entry of a Home Control server (CONF_HOME_CONTROL) while /me names that
+server as the account's and its backups are on, so a Home Assistant of one's
 own never sees it.
+
+A backup is read once, into a temporary file: the storage checks its MD5,
+which must be known before it is sent, and Home Assistant encrypts a backup
+afresh, with new random salts, each time its stream is opened.
 """
 
 import base64
 from collections.abc import AsyncIterator, Callable, Coroutine
 import hashlib
-from typing import Any, Final, override
+import os
+from pathlib import Path
+import tempfile
+from typing import IO, Any, Final, override
 
-from aiohttp import ClientError, ClientTimeout
+from aiohttp import ClientError, ClientResponseError, ClientTimeout
 
 from homeassistant.components.backup import (
     AgentBackup,
@@ -30,10 +38,13 @@ from homeassistant.helpers.aiohttp_client import (
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
 from .api import HyperNoesisClient, HyperNoesisError, StoredBackup
-from .const import DOMAIN, SIGNAL_BACKUP_AGENTS
+from .const import CONF_HOME_CONTROL, DOMAIN, SIGNAL_BACKUP_AGENTS
 
 AGENT_NAME: Final = "HyperNoesis"
 TRANSFER_TIMEOUT: Final = ClientTimeout(total=None, connect=30, sock_read=120)
+# What HyperNoesis keeps of one backup.
+MAX_BACKUP_BYTES: Final = 512 * 1024 * 1024
+CHUNK_BYTES: Final = 1024 * 1024
 
 
 async def async_get_backup_agents(
@@ -45,15 +56,21 @@ async def async_get_backup_agents(
         for entry in hass.config_entries.async_loaded_entries(DOMAIN)
         if entry.unique_id is not None
         and entry.state is ConfigEntryState.LOADED
-        and _has_backups(entry)
+        and has_backups(entry)
     ]
 
 
-def _has_backups(entry: ConfigEntry) -> bool:
-    """Return whether /me said the account's Home Control backups are on."""
+def has_backups(entry: ConfigEntry) -> bool:
+    """Return whether the entry is the account's Home Control, with backups on."""
+    instance = entry.data.get(CONF_HOME_CONTROL)
     runtime = getattr(entry, "runtime_data", None)
     account = runtime.coordinator.data if runtime is not None else None
-    return account is not None and account.home_control_backups
+    return (
+        instance is not None
+        and account is not None
+        and account.home_control_backups
+        and account.home_control_instance == instance
+    )
 
 
 @callback
@@ -95,7 +112,9 @@ class HyperNoesisBackupAgent(BackupAgent):
             )
             response.raise_for_status()
         except (HyperNoesisError, ClientError, TimeoutError) as err:
-            raise BackupAgentError(f"Failed to download the backup: {err}") from err
+            raise BackupAgentError(
+                f"Failed to download the backup: {_reason(err)}"
+            ) from err
         return ChunkAsyncStreamIterator(response.content)
 
     @override
@@ -110,17 +129,16 @@ class HyperNoesisBackupAgent(BackupAgent):
         """Send a backup; only encrypted ones are taken."""
         if not backup.protected:
             raise BackupAgentError("HyperNoesis keeps only encrypted backups")
-        md5 = await _b64md5(open_stream, backup.size)
+        path, size, md5 = await _async_spool(self._hass, open_stream)
         try:
             url = await self._client.backup_upload_url(
-                backup.backup_id, backup.size, md5, backup.as_dict()
+                backup.backup_id, size, md5, {**backup.as_dict(), "size": size}
             )
-            stream = await open_stream()
             response = await async_get_clientsession(self._hass).put(
                 url,
-                data=_count(stream, on_progress),
+                data=_read(self._hass, path, on_progress),
                 headers={
-                    "Content-Length": str(backup.size),
+                    "Content-Length": str(size),
                     "Content-MD5": md5,
                     "Content-Type": "application/x-tar",
                 },
@@ -130,7 +148,11 @@ class HyperNoesisBackupAgent(BackupAgent):
             response.release()
             await self._client.backup_complete(backup.backup_id)
         except (HyperNoesisError, ClientError, TimeoutError) as err:
-            raise BackupAgentError(f"Failed to upload the backup: {err}") from err
+            raise BackupAgentError(
+                f"Failed to upload the backup: {_reason(err)}"
+            ) from err
+        finally:
+            await self._hass.async_add_executor_job(_remove, path)
 
     @override
     async def async_delete_backup(self, backup_id: str, **kwargs: Any) -> None:
@@ -167,26 +189,61 @@ class HyperNoesisBackupAgent(BackupAgent):
         raise BackupNotFound(f"Backup {backup_id} not found")
 
 
-async def _b64md5(
-    open_stream: Callable[[], Coroutine[Any, Any, AsyncIterator[bytes]]], size: int
-) -> str:
-    """Return the base64 MD5 of the backup, which the storage checks."""
+def _reason(err: Exception) -> str:
+    """Say why a transfer failed, without the signed address in the error."""
+    if isinstance(err, ClientResponseError):
+        return f"HTTP {err.status}"
+    if isinstance(err, HyperNoesisError):
+        return str(err)
+    return type(err).__name__
+
+
+async def _async_spool(
+    hass: HomeAssistant,
+    open_stream: Callable[[], Coroutine[Any, Any, AsyncIterator[bytes]]],
+) -> tuple[Path, int, str]:
+    """Write the backup once to a temporary file; return it, its size and MD5."""
+    file, path = await hass.async_add_executor_job(_create_spool)
     digest = hashlib.md5()
-    read = 0
-    async for chunk in await open_stream():
-        read += len(chunk)
-        digest.update(chunk)
-    if read != size:
-        raise BackupAgentError(f"The backup has {read} bytes, not {size}")
-    return base64.b64encode(digest.digest()).decode()
+    size = 0
+    try:
+        async for chunk in await open_stream():
+            size += len(chunk)
+            if size > MAX_BACKUP_BYTES:
+                raise BackupAgentError("The backup is larger than HyperNoesis keeps")
+            digest.update(chunk)
+            await hass.async_add_executor_job(file.write, chunk)
+        await hass.async_add_executor_job(file.close)
+    except BaseException:
+        await hass.async_add_executor_job(_discard, file, path)
+        raise
+    return path, size, base64.b64encode(digest.digest()).decode()
 
 
-async def _count(
-    stream: AsyncIterator[bytes], on_progress: OnProgressCallback
+def _create_spool() -> tuple[IO[bytes], Path]:
+    descriptor, name = tempfile.mkstemp(prefix="hypernoesis-backup-", suffix=".tar")
+    return os.fdopen(descriptor, "wb"), Path(name)
+
+
+def _discard(file: IO[bytes], path: Path) -> None:
+    file.close()
+    _remove(path)
+
+
+def _remove(path: Path) -> None:
+    path.unlink(missing_ok=True)
+
+
+async def _read(
+    hass: HomeAssistant, path: Path, on_progress: OnProgressCallback
 ) -> AsyncIterator[bytes]:
-    """Pass the bytes on and report how many were sent."""
+    """Read the spooled backup and report how many bytes were sent."""
+    file = await hass.async_add_executor_job(path.open, "rb")
     sent = 0
-    async for chunk in stream:
-        sent += len(chunk)
-        on_progress(bytes_uploaded=sent)
-        yield chunk
+    try:
+        while chunk := await hass.async_add_executor_job(file.read, CHUNK_BYTES):
+            sent += len(chunk)
+            on_progress(bytes_uploaded=sent)
+            yield chunk
+    finally:
+        await hass.async_add_executor_job(file.close)

@@ -602,7 +602,7 @@ class HyperNoesisRelay:
         except vol.Invalid as err:
             raise RemoteToolError(CODE_INVALID_ARGUMENTS, str(err)) from err
         except PlatformRequestError as err:
-            raise RemoteToolError(CODE_FAILED, str(err)) from err
+            raise RemoteToolError(err.code, str(err)) from err
 
     async def _async_payload(self) -> dict[str, Any]:
         """Return the tools, the prompt and the language of the home."""

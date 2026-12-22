@@ -11,15 +11,22 @@ import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
 
-from custom_components.hypernoesis.const import CONF_REMOTE_CONTROL, DOMAIN
+from custom_components.hypernoesis.const import (
+    CONF_HOME_CONTROL,
+    CONF_REMOTE_CONTROL,
+    DOMAIN,
+    ISSUE_RESTORE_FAILED,
+)
 from custom_components.hypernoesis.provision import (
     BACKUP_COPIES,
     TOKEN_CARRY_FILE,
     ProvisionState,
+    applied_marker,
     async_apply_carried_token,
+    async_apply_pending,
     async_load_state,
     async_provision,
-    async_save_state,
+    async_update_state,
     read_carried_token,
     read_provision,
     restored_marker,
@@ -30,14 +37,19 @@ from homeassistant.components.backup.config import ScheduleRecurrence
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_LLM_HASS_API
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.setup import async_setup_component
 
 from .conftest import API_URL, ME, NEW_TOKEN, TOKEN_URL, USER_ID, calls
 
 PASSWORD = "backup-password-0123456789"
 PROVISION_ID = "provision-0001"
+INSTANCE_ID = "instance-1"
 AGENT_ID = f"{DOMAIN}.{USER_ID}"
-ME_WITH_BACKUPS = {**ME, "homeControl": {"backups": True}}
+ME_WITH_BACKUPS = {**ME, "homeControl": {"instanceId": INSTANCE_ID, "backups": True}}
+RESTORE_BACKUP = (
+    "homeassistant.components.backup.manager.BackupManager.async_restore_backup"
+)
 
 
 def write_provision(
@@ -53,6 +65,7 @@ def write_provision(
         json.dumps(
             {
                 "id": provision_id,
+                "instanceId": INSTANCE_ID,
                 "token": {
                     "access_token": "access-9",
                     "refresh_token": "refresh-9",
@@ -103,6 +116,30 @@ def entries(hass: HomeAssistant) -> list[Any]:
     return hass.config_entries.async_entries(DOMAIN)
 
 
+def home_control(hass: HomeAssistant, entry: MockConfigEntry) -> None:
+    """Make an entry the one of a Home Control server."""
+    entry.add_to_hass(hass)
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, CONF_HOME_CONTROL: INSTANCE_ID}
+    )
+
+
+def touch(path: Path) -> None:
+    """Create a marker file and its folder."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.touch()
+
+
+async def exists(hass: HomeAssistant, path: Path) -> bool:
+    """Return whether a file exists, off the event loop."""
+    return await hass.async_add_executor_job(path.exists)
+
+
+def forget(state: ProvisionState) -> None:
+    """Forget everything, as the store of an older server's backup does."""
+    state.backup_password = state.pending_backup = state.pending_restore = None
+
+
 async def test_no_file_no_entry(hass: HomeAssistant, api: AiohttpClientMocker) -> None:
     """A Home Assistant of one's own, with no file, is left alone."""
     await start(hass)
@@ -113,7 +150,7 @@ async def test_no_file_no_entry(hass: HomeAssistant, api: AiohttpClientMocker) -
 async def test_provision_creates_entry(
     hass: HomeAssistant, api: AiohttpClientMocker, provision_path: Path
 ) -> None:
-    """The file becomes a connected entry with control from /voice on."""
+    """The file becomes a connected Home Control entry with control from /voice on."""
     write_provision(provision_path)
     await start(hass)
 
@@ -121,9 +158,10 @@ async def test_provision_creates_entry(
     assert entry.unique_id == USER_ID
     assert entry.state is ConfigEntryState.LOADED
     assert entry.data["token"]["access_token"] == "access-9"
+    assert entry.data[CONF_HOME_CONTROL] == INSTANCE_ID
     assert entry.options[CONF_REMOTE_CONTROL] is True
     assert entry.options[CONF_LLM_HASS_API] == ["assist"]
-    assert (await async_load_state(hass)).applied == PROVISION_ID
+    assert await exists(hass, applied_marker(hass, PROVISION_ID))
 
 
 async def test_expired_token_is_refreshed_first(
@@ -147,36 +185,74 @@ async def test_unreachable_account_retries_next_start(
     await start(hass)
 
     assert entries(hass) == []
-    assert (await async_load_state(hass)).applied is None
+    assert not await exists(hass, applied_marker(hass, PROVISION_ID))
 
 
-@pytest.mark.parametrize(
-    ("expires_in", "kept"), [(1800, "access-1"), (7200, "access-9")]
-)
-async def test_existing_entry_keeps_the_newer_token(
+async def test_refreshed_token_outlives_a_failed_link(
+    hass: HomeAssistant,
+    aioclient_mock: AiohttpClientMocker,
+    provision_path: Path,
+    backups_dir: Path,
+) -> None:
+    """A refresh spends the file's refresh token: the new one is kept and used next."""
+    aioclient_mock.post(TOKEN_URL, json=NEW_TOKEN)
+    aioclient_mock.get(f"{API_URL}/me", status=503)
+    write_provision(provision_path, expires_in=-10)
+    await start(hass)
+    assert entries(hass) == []
+    carried = await hass.async_add_executor_job(
+        read_carried_token, backups_dir / TOKEN_CARRY_FILE
+    )
+    assert carried is not None
+    assert carried[0] is None
+    assert carried[1]["refresh_token"] == NEW_TOKEN["refresh_token"]
+
+    # The next start: the account answers, and the spent token is not sent again.
+    aioclient_mock.clear_requests()
+    aioclient_mock.post(TOKEN_URL, json=NEW_TOKEN)
+    aioclient_mock.get(f"{API_URL}/me", json=ME_WITH_BACKUPS)
+    aioclient_mock.get(f"{API_URL}/voices", json={"voices": [{"id": "v"}]})
+    aioclient_mock.get(f"{API_URL}/backups", json={"backups": []})
+    await async_provision(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    [entry] = entries(hass)
+    assert entry.data["token"]["refresh_token"] == NEW_TOKEN["refresh_token"]
+    assert calls(aioclient_mock, "POST", TOKEN_URL) == []
+
+
+async def test_existing_entry_keeps_its_sign_in(
     hass: HomeAssistant,
     api: AiohttpClientMocker,
     provision_path: Path,
     config_entry: MockConfigEntry,
-    expires_in: float,
-    kept: str,
 ) -> None:
-    """An entry of the same account gets the file's token only when it is newer."""
+    """A server restored from another's backup keeps the entry it brought back.
+
+    The file's token may be spent, so it is neither refreshed nor used; the
+    entry is marked as this Home Control server's.
+    """
     config_entry.add_to_hass(hass)
-    write_provision(provision_path, expires_in=expires_in)
+    write_provision(provision_path, expires_in=-10)
     await start(hass)
 
     assert entries(hass) == [config_entry]
-    assert config_entry.data["token"]["access_token"] == kept
-    assert (await async_load_state(hass)).applied == PROVISION_ID
+    assert config_entry.data["token"]["access_token"] == "access-1"
+    assert config_entry.data[CONF_HOME_CONTROL] == INSTANCE_ID
+    assert calls(api, "POST", TOKEN_URL) == []
+    assert await exists(hass, applied_marker(hass, PROVISION_ID))
 
 
 async def test_applied_file_is_not_read_again(
-    hass: HomeAssistant, api: AiohttpClientMocker, provision_path: Path
+    hass: HomeAssistant,
+    api: AiohttpClientMocker,
+    provision_path: Path,
+    backups_dir: Path,
 ) -> None:
-    """The same file twice links once."""
+    """The same file twice links once, also after a restore replaced the store."""
     write_provision(provision_path)
-    await async_save_state(hass, ProvisionState(applied=PROVISION_ID))
+    await hass.async_add_executor_job(touch, applied_marker(hass, PROVISION_ID))
+    assert applied_marker(hass, PROVISION_ID).parent == backups_dir
     await start(hass)
 
     assert entries(hass) == []
@@ -198,6 +274,26 @@ async def test_backups_are_set_up(
     assert config.automatic_backups_configured is True
     state = await async_load_state(hass)
     assert state.pending_backup is None
+    # Kept for when the platform turns the backups on again.
+    assert state.backup_password == PASSWORD
+
+
+async def test_backups_off_need_no_agent(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, provision_path: Path
+) -> None:
+    """A server ordered with backups off says so at once, without the agent."""
+    me = {**ME, "homeControl": {"instanceId": INSTANCE_ID, "backups": False}}
+    aioclient_mock.get(f"{API_URL}/me", json=me)
+    aioclient_mock.get(f"{API_URL}/voices", json={"voices": [{"id": "v"}]})
+    write_provision(provision_path, enabled=False)
+    with patch("custom_components.hypernoesis.provision.AGENT_WAIT_SECONDS", 60):
+        await start(hass)
+
+    config = hass.data[DATA_MANAGER].config.data
+    assert AGENT_ID not in hass.data[DATA_MANAGER].backup_agents
+    assert config.create_backup.agent_ids == []
+    assert config.schedule.recurrence is ScheduleRecurrence.NEVER
+    assert (await async_load_state(hass)).pending_backup is None
 
 
 async def test_restore_runs_once(
@@ -206,33 +302,76 @@ async def test_restore_runs_once(
     """A server that replaces another restores the backup, once."""
     write_provision(provision_path, restore="backup-7")
     restore = AsyncMock()
-    with patch(
-        "homeassistant.components.backup.manager.BackupManager.async_restore_backup",
-        restore,
+    with patch(RESTORE_BACKUP, restore):
+        await start(hass)
+
+        restore.assert_awaited_once()
+        assert restore.await_args.args == ("backup-7",)
+        assert restore.await_args.kwargs["agent_id"] == AGENT_ID
+        assert restore.await_args.kwargs["password"] == PASSWORD
+        assert restore.await_args.kwargs["restore_database"] is False
+        assert restore.await_args.kwargs["restore_homeassistant"] is True
+        assert await exists(hass, restored_marker(hass, PROVISION_ID))
+
+        # After the restore, the store is the old server's: the backups folder
+        # says the file was applied and its restore has run.
+        await async_update_state(hass, forget)
+        await async_provision(hass)
+        [entry] = entries(hass)
+
+        def pending(state: ProvisionState) -> None:
+            state.pending_restore = {
+                "backupId": "backup-7",
+                "provisionId": PROVISION_ID,
+                "until": time.time() + 600,
+            }
+
+        await async_update_state(hass, pending)
+        await async_apply_pending(hass, entry)
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+    restore.assert_awaited_once()
+
+
+async def test_late_restore_is_dropped(
+    hass: HomeAssistant, api: AiohttpClientMocker, provision_path: Path
+) -> None:
+    """A restore that could not start in time never runs over later settings."""
+    write_provision(provision_path, restore="backup-7")
+    restore = AsyncMock()
+    with (
+        patch("custom_components.hypernoesis.provision.RESTORE_WINDOW_SECONDS", -1),
+        patch(RESTORE_BACKUP, restore),
     ):
         await start(hass)
 
-    restore.assert_awaited_once()
-    assert restore.await_args.args == ("backup-7",)
-    assert restore.await_args.kwargs["agent_id"] == AGENT_ID
-    assert restore.await_args.kwargs["password"] == PASSWORD
-    assert restore.await_args.kwargs["restore_database"] is False
-    assert restore.await_args.kwargs["restore_homeassistant"] is True
-    assert await hass.async_add_executor_job(restored_marker(hass, PROVISION_ID).exists)
-
-    # After the restore, the store is the old server's: the file is new to it,
-    # but the marker in the backups folder says its restore has run.
-    await async_save_state(hass, ProvisionState())
-    await async_provision(hass)
-    await hass.async_block_till_done(wait_background_tasks=True)
+    restore.assert_not_awaited()
     assert (await async_load_state(hass)).pending_restore is None
+    assert ir.async_get(hass).async_get_issue(DOMAIN, ISSUE_RESTORE_FAILED)
+    # The backups are set up all the same.
+    assert hass.data[DATA_MANAGER].config.data.create_backup.agent_ids == [AGENT_ID]
+
+
+async def test_failed_restore_waits_for_the_next_start(
+    hass: HomeAssistant, api: AiohttpClientMocker, provision_path: Path
+) -> None:
+    """A restore that fails is reported, and tried again before its deadline."""
+    write_provision(provision_path, restore="backup-7")
+    with patch(RESTORE_BACKUP, AsyncMock(side_effect=OSError("disk full"))):
+        await start(hass)
+
+    assert not await exists(hass, restored_marker(hass, PROVISION_ID))
+    pending = (await async_load_state(hass)).pending_restore
+    assert pending is not None
+    assert pending["backupId"] == "backup-7"
+    assert ir.async_get(hass).async_get_issue(DOMAIN, ISSUE_RESTORE_FAILED)
 
 
 async def test_carried_token_replaces_an_older_restored_one(
     hass: HomeAssistant, config_entry: MockConfigEntry, backups_dir: Path
 ) -> None:
     """The token kept in the backups folder wins over the one a backup brought back."""
-    config_entry.add_to_hass(hass)
+    home_control(hass, config_entry)
     newer = {**config_entry.data["token"], "access_token": "access-new"}
     newer["expires_at"] = config_entry.data["token"]["expires_at"] + 600
     write_carried_token(backups_dir / TOKEN_CARRY_FILE, USER_ID, newer)
@@ -240,20 +379,49 @@ async def test_carried_token_replaces_an_older_restored_one(
     await async_apply_carried_token(hass)
     assert config_entry.data["token"]["access_token"] == "access-new"
 
-    older = {**newer, "access_token": "access-old", "expires_at": 0}
-    write_carried_token(backups_dir / TOKEN_CARRY_FILE, USER_ID, older)
+
+async def test_carried_token_is_for_home_control_only(
+    hass: HomeAssistant, config_entry: MockConfigEntry, backups_dir: Path
+) -> None:
+    """A Home Assistant of one's own neither reads nor writes a carried token."""
+    config_entry.add_to_hass(hass)
+    newer = {**config_entry.data["token"], "access_token": "access-new"}
+    newer["expires_at"] = config_entry.data["token"]["expires_at"] + 600
+    write_carried_token(backups_dir / TOKEN_CARRY_FILE, USER_ID, newer)
+
     await async_apply_carried_token(hass)
-    assert config_entry.data["token"]["access_token"] == "access-new"
+    assert config_entry.data["token"]["access_token"] == "access-1"
 
 
+def test_carried_token_never_goes_back(tmp_path: Path) -> None:
+    """An older token never replaces a newer one; the account id fills in."""
+    path = tmp_path / TOKEN_CARRY_FILE
+    newer = {"access_token": "a-2", "refresh_token": "r-2", "expires_at": 2000.0}
+    older = {"access_token": "a-1", "refresh_token": "r-1", "expires_at": 1000.0}
+    write_carried_token(path, None, newer)
+    write_carried_token(path, USER_ID, older)
+    assert read_carried_token(path) == (None, newer)
+    write_carried_token(path, USER_ID, newer)
+    assert read_carried_token(path) == (USER_ID, newer)
+    write_carried_token(path, None, newer)
+    assert read_carried_token(path) == (USER_ID, newer)
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert [file.name for file in tmp_path.iterdir()] == [TOKEN_CARRY_FILE]
+
+
+@pytest.mark.parametrize("is_home_control", [True, False])
 async def test_refresh_is_carried(
     hass: HomeAssistant,
     api: AiohttpClientMocker,
     config_entry: MockConfigEntry,
     backups_dir: Path,
+    is_home_control: bool,
 ) -> None:
-    """A refresh writes the new token where a restore leaves it, root only."""
-    config_entry.add_to_hass(hass)
+    """A refresh writes the new token where a restore leaves it, on Home Control."""
+    if is_home_control:
+        home_control(hass, config_entry)
+    else:
+        config_entry.add_to_hass(hass)
     hass.config_entries.async_update_entry(
         config_entry,
         data={
@@ -265,10 +433,12 @@ async def test_refresh_is_carried(
 
     path = backups_dir / TOKEN_CARRY_FILE
     carried = await hass.async_add_executor_job(read_carried_token, path)
+    if not is_home_control:
+        assert carried is None
+        return
     assert carried is not None
     assert carried[0] == USER_ID
     assert carried[1]["refresh_token"] == NEW_TOKEN["refresh_token"]
-    assert path.stat().st_mode & 0o777 == 0o600
 
 
 def test_broken_file_is_ignored(tmp_path: Path) -> None:
@@ -279,3 +449,5 @@ def test_broken_file_is_ignored(tmp_path: Path) -> None:
     path.write_text("not json", encoding="utf-8")
     assert read_provision(path) is None
     assert read_provision(tmp_path / "missing.json") is None
+    write_provision(path, provision_id="../../etc/passwd")
+    assert read_provision(path) is None

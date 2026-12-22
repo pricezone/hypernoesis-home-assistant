@@ -74,7 +74,8 @@ class Account:
     credits: float
     daily_limit: float
     used_today: float
-    # True when the account runs a Home Control server with its backups on.
+    # The account's Home Control instance, and whether its backups are on.
+    home_control_instance: str | None = None
     home_control_backups: bool = False
 
 
@@ -94,9 +95,11 @@ class Voice:
     name: str
 
 
-def _home_control_backups(value: Any) -> bool:
-    """Return whether /me says the Home Control backups are on."""
-    return isinstance(value, dict) and value.get("backups") is True
+def _home_control(value: Any) -> tuple[str | None, bool]:
+    """Return the Home Control instance /me names, and whether its backups are on."""
+    if not isinstance(value, dict) or not isinstance(value.get("instanceId"), str):
+        return None, False
+    return value["instanceId"], value.get("backups") is True
 
 
 def _url(data: dict[str, Any], key: str) -> str:
@@ -193,6 +196,7 @@ class HyperNoesisClient:
     async def me(self) -> Account:
         """Return the account, its credits and its use today."""
         data = await self._json("GET", "/me")
+        home_control, backups = _home_control(data.get("homeControl"))
         try:
             user = data["user"]
             account = Account(
@@ -201,7 +205,8 @@ class HyperNoesisClient:
                 credits=float(data["credits"]),
                 daily_limit=float(data.get("dailyLimit") or 0),
                 used_today=float(data.get("usedToday") or 0),
-                home_control_backups=_home_control_backups(data.get("homeControl")),
+                home_control_instance=home_control,
+                home_control_backups=backups,
             )
         except (KeyError, TypeError, ValueError) as err:
             raise HyperNoesisError("invalid_response") from err
