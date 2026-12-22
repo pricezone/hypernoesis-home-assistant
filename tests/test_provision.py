@@ -59,6 +59,7 @@ def write_provision(
     expires_in: float = 3600,
     restore: str | None = None,
     enabled: bool = True,
+    locale: dict[str, str] | None = None,
 ) -> None:
     """Write a provision file as HyperNoesis leaves it."""
     path.write_text(
@@ -74,6 +75,7 @@ def write_provision(
                 },
                 "backup": {"password": PASSWORD, "enabled": enabled},
                 "restore": {"backupId": restore} if restore else None,
+                **({"locale": locale} if locale else {}),
             }
         ),
         encoding="utf-8",
@@ -280,6 +282,55 @@ async def test_restored_entry_of_another_server_is_marked_again(
     assert config_entry.data["token"]["access_token"] == "access-new"
     assert AGENT_ID in hass.data[DATA_MANAGER].backup_agents
     assert calls(api, "POST", TOKEN_URL) == []
+
+
+GREEK = {
+    "timeZone": "Europe/Athens",
+    "country": "GR",
+    "language": "el",
+    "currency": "EUR",
+}
+
+
+async def test_first_start_takes_the_subscribers_place(
+    hass: HomeAssistant, api: AiohttpClientMocker, provision_path: Path
+) -> None:
+    """Time zone, country, language and currency come from the file."""
+    write_provision(provision_path, locale=GREEK)
+    await start(hass)
+
+    assert hass.config.time_zone == "Europe/Athens"
+    assert hass.config.country == "GR"
+    assert hass.config.language == "el"
+    assert hass.config.currency == "EUR"
+    assert len(entries(hass)) == 1
+
+
+async def test_applied_file_keeps_the_persons_place(
+    hass: HomeAssistant, api: AiohttpClientMocker, provision_path: Path
+) -> None:
+    """Once applied, the place is the person's to change."""
+    write_provision(provision_path, locale=GREEK)
+    await hass.async_add_executor_job(touch, applied_marker(hass, PROVISION_ID))
+    zone = hass.config.time_zone
+    await start(hass)
+
+    assert hass.config.time_zone == zone
+    assert hass.config.country != "GR"
+
+
+def test_unknown_time_zone_is_refused(provision_path: Path) -> None:
+    """A file with a time zone that does not exist is not used."""
+    write_provision(provision_path, locale={"timeZone": "Mars/Olympus"})
+    assert read_provision(provision_path) is None
+
+
+def test_locale_is_optional(provision_path: Path) -> None:
+    """A file without a place still links the server."""
+    write_provision(provision_path)
+    provision = read_provision(provision_path)
+    assert provision is not None
+    assert provision.locale is None
 
 
 async def test_applied_file_is_not_read_again(

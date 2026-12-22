@@ -238,7 +238,7 @@ async def test_hello(
     assert connection.headers["Authorization"] == "Bearer access-1"
     assert connection.headers["User-Agent"] == USER_AGENT
     assert hello["protocol"] == 1
-    assert hello["integration"] == "0.2.0"
+    assert hello["integration"] == "0.2.1"
     assert hello["homeAssistant"] == HA_VERSION
     assert hello["language"] == "en"
     names = {tool["name"] for tool in hello["tools"]}

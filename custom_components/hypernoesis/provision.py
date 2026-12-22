@@ -34,7 +34,8 @@ from homeassistant.components.backup.config import ScheduleRecurrence
 from homeassistant.config_entries import SOURCE_IMPORT, ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.data_entry_flow import FlowResultType
-from homeassistant.helpers import issue_registry as ir
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import config_validation as cv, issue_registry as ir
 from homeassistant.helpers.storage import Store
 from homeassistant.util.hass_dict import HassKey
 
@@ -64,6 +65,23 @@ RESTORE_WINDOW_SECONDS: Final = 3600
 # Ids go into file names.
 _ID: Final = vol.All(str, vol.Match(r"^[A-Za-z0-9_-]+$"))
 
+# The subscriber's place, so the server's clock and language are theirs.
+_LOCALE: Final = vol.Schema(
+    {
+        vol.Optional("timeZone"): cv.time_zone,
+        vol.Optional("country"): vol.All(str, vol.Match(r"^[A-Z]{2}$")),
+        vol.Optional("language"): vol.In(["el", "en"]),
+        vol.Optional("currency"): vol.All(str, vol.Match(r"^[A-Z]{3}$")),
+    }
+)
+# The file's names, then the core configuration's.
+_LOCALE_KEYS: Final = (
+    ("timeZone", "time_zone"),
+    ("country", "country"),
+    ("language", "language"),
+    ("currency", "currency"),
+)
+
 PROVISION_SCHEMA: Final = vol.Schema(
     {
         vol.Required("id"): vol.All(_ID, vol.Length(min=8, max=64)),
@@ -82,6 +100,7 @@ PROVISION_SCHEMA: Final = vol.Schema(
                 vol.Required("enabled"): bool,
             }
         ),
+        vol.Optional("locale", default=None): vol.Any(None, _LOCALE),
         vol.Optional("restore", default=None): vol.Any(
             None,
             vol.Schema(
@@ -103,6 +122,7 @@ class Provision:
     backups_enabled: bool
     backup_password: str
     restore_backup_id: str | None
+    locale: dict[str, str] | None = None
 
 
 @dataclass(slots=True)
@@ -145,6 +165,7 @@ def read_provision(path: Path) -> Provision | None:
         backups_enabled=data["backup"]["enabled"],
         backup_password=data["backup"]["password"],
         restore_backup_id=restore["backupId"] if restore else None,
+        locale=dict(data["locale"]) if data["locale"] else None,
     )
 
 
@@ -225,6 +246,7 @@ async def async_provision(hass: HomeAssistant) -> None:
         applied_marker(hass, provision.provision_id).exists
     ):
         return
+    await _async_apply_locale(hass, provision.locale)
     restore = provision.restore_backup_id
     if restore is not None and await hass.async_add_executor_job(
         restored_marker(hass, provision.provision_id).exists
@@ -258,6 +280,25 @@ async def async_provision(hass: HomeAssistant) -> None:
     hass.async_create_task(
         _async_import(hass, provision, token), "hypernoesis provision"
     )
+
+
+async def _async_apply_locale(
+    hass: HomeAssistant, locale: dict[str, str] | None
+) -> None:
+    """Set the server's time zone, country, language and currency, once.
+
+    Only with a file not applied yet: afterwards they are the person's to
+    change, and a restore brings back the ones they chose.
+    """
+    changes = {
+        key: locale[name] for name, key in _LOCALE_KEYS if name in (locale or {})
+    }
+    if not changes:
+        return
+    try:
+        await hass.config.async_update(**changes)
+    except (HomeAssistantError, ValueError) as err:
+        LOGGER.warning("The server's place could not be set: %s", err)
 
 
 def _mark_home_control(hass: HomeAssistant, instance_id: str) -> None:
