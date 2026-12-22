@@ -50,6 +50,24 @@ def auto_enable_custom_integrations(enable_custom_integrations: None) -> None:
 
 
 @pytest.fixture(autouse=True)
+def backups_dir(tmp_path: Path) -> Generator[Path]:
+    """Keep the backups folder (the carried token) of each test apart."""
+    path = tmp_path / "backups"
+    with patch(
+        "custom_components.hypernoesis.provision.backups_path", return_value=path
+    ):
+        yield path
+
+
+@pytest.fixture(autouse=True)
+def provision_path(tmp_path: Path) -> Generator[Path]:
+    """Point the provision file at a test folder; no file unless a test writes it."""
+    path = tmp_path / "provision.json"
+    with patch("custom_components.hypernoesis.provision.PROVISION_PATH", path):
+        yield path
+
+
+@pytest.fixture(autouse=True)
 def tts_cache_dir(tmp_path: Path) -> Generator[Path]:
     """Keep the speech cache of Home Assistant in a temporary folder."""
     with patch(

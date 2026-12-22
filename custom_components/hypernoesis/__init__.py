@@ -2,13 +2,15 @@
 
 from dataclasses import dataclass
 
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
-from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers import config_validation as cv, issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.config_entry_oauth2_flow import OAuth2Session
+from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.typing import ConfigType
 
 from .api import (
     HyperNoesisAuthError,
@@ -17,6 +19,7 @@ from .api import (
     Voice,
     no_credits_issue_id,
 )
+from .backup import has_backups
 from .const import (
     CONF_AREA_HOMES,
     CONF_BASE_URL,
@@ -26,6 +29,7 @@ from .const import (
     DEFAULT_BASE_URL,
     DOMAIN,
     LOGGER,
+    SIGNAL_BACKUP_AGENTS,
 )
 from .coordinator import HyperNoesisCoordinator
 from .oauth import (
@@ -34,6 +38,7 @@ from .oauth import (
     async_warn_base_url,
 )
 from .pipeline import async_create_pipeline
+from .provision import async_apply_pending, async_carry_token, async_provision
 from .relay import (
     HyperNoesisRelay,
     async_create_relay_issue,
@@ -43,6 +48,10 @@ from .relay import (
 from .remote import async_disable_remote_api, async_enable_remote_api
 
 PLATFORMS = [Platform.CONVERSATION, Platform.SENSOR, Platform.STT, Platform.TTS]
+
+# A Home Control server names the integration in configuration.yaml, so that
+# it starts before it has an entry and links itself (provision.py).
+CONFIG_SCHEMA = cv.empty_config_schema(DOMAIN)
 
 
 @dataclass
@@ -58,14 +67,22 @@ class HyperNoesisData:
 type HyperNoesisConfigEntry = ConfigEntry[HyperNoesisData]
 
 
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Link a Home Control server to its account, when it has a provision file."""
+    await async_provision(hass)
+    return True
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: HyperNoesisConfigEntry) -> bool:
     """Set up HyperNoesis Voice from a config entry."""
     base_url = entry.data.get(CONF_BASE_URL, DEFAULT_BASE_URL)
     if base_url != DEFAULT_BASE_URL:
         async_warn_base_url(hass, base_url)
     session = OAuth2Session(hass, entry, HyperNoesisImplementation(hass, base_url))
+    carried: str | None = None
 
     async def get_token(refused: str | None) -> str:
+        nonlocal carried
         if refused is not None and session.token.get("access_token") == refused:
             # Mark the refused token as expired; the session then refreshes it
             # under its lock, once, also when several requests were refused.
@@ -73,6 +90,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: HyperNoesisConfigEntry) 
                 entry, data={**entry.data, "token": {**session.token, "expires_at": 0}}
             )
         await session.async_ensure_token_valid()
+        if (refresh := session.token.get("refresh_token")) != carried:
+            # A refresh replaced the refresh token: keep the new one where a
+            # restore leaves it.
+            carried = refresh
+            async_carry_token(hass, entry)
         return str(session.token["access_token"])
 
     client = HyperNoesisClient(
@@ -103,7 +125,42 @@ async def async_setup_entry(hass: HomeAssistant, entry: HyperNoesisConfigEntry) 
         )
 
     _async_start_relay(hass, entry)
+    _async_watch_backups(hass, entry)
+    async_carry_token(hass, entry)
+    entry.async_create_background_task(
+        hass, async_apply_pending(hass, entry), "hypernoesis provision settings"
+    )
     return True
+
+
+@callback
+def _async_watch_backups(hass: HomeAssistant, entry: HyperNoesisConfigEntry) -> None:
+    """Tell the backup manager when the account's backup agent comes or goes.
+
+    The manager lists the agents of loaded entries only, so it is told once
+    the entry is loaded, and again as it unloads.
+    """
+    coordinator = entry.runtime_data.coordinator
+    had = has_backups(entry)
+
+    @callback
+    def changed() -> None:
+        nonlocal had
+        has = has_backups(entry)
+        if has != had:
+            had = has
+            async_dispatcher_send(hass, SIGNAL_BACKUP_AGENTS)
+
+    @callback
+    def state_changed() -> None:
+        if had and entry.state in (
+            ConfigEntryState.LOADED,
+            ConfigEntryState.UNLOAD_IN_PROGRESS,
+        ):
+            async_dispatcher_send(hass, SIGNAL_BACKUP_AGENTS)
+
+    entry.async_on_unload(coordinator.async_add_listener(changed))
+    entry.async_on_unload(entry.async_on_state_change(state_changed))
 
 
 @callback

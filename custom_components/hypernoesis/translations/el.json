@@ -24,7 +24,8 @@
       "oauth_timeout": "Η σύνδεση άργησε πολύ. Δοκίμασε ξανά.",
       "oauth_unauthorized": "Το HyperNoesis αρνήθηκε τη σύνδεση.",
       "oauth_implementation_unavailable": "Η σύνδεση δεν είναι διαθέσιμη αυτή τη στιγμή. Δοκίμασε αργότερα.",
-      "user_rejected_authorize": "Η σύνδεση ακυρώθηκε: {error}"
+      "user_rejected_authorize": "Η σύνδεση ακυρώθηκε: {error}",
+      "provisioned": "Ο server Έλεγχος σπιτιού συνδέθηκε με τον λογαριασμό σας στο HyperNoesis."
     },
     "create_entry": {
       "default": "Ο λογαριασμός σου στο HyperNoesis συνδέθηκε."
@@ -102,6 +103,10 @@
     "relay_disconnected": {
       "title": "Ο έλεγχος από το /voice αποσυνδέθηκε",
       "description": "Αυτό το σπίτι αποσυνδέθηκε από τον έλεγχο από το /voice στον λογαριασμό σου στο HyperNoesis. Για να το συνδέσεις ξανά, άνοιξε τις ρυθμίσεις του HyperNoesis Voice και αποθήκευσέ τες με τον έλεγχο από το /voice ανοιχτό."
+    },
+    "restore_failed": {
+      "title": "Το αντίγραφο ασφαλείας δεν επαναφέρθηκε",
+      "description": "Αυτός ο server Home Control θα επανέφερε το αντίγραφο ασφαλείας του προηγούμενου server σου, αλλά η επαναφορά δεν έγινε. Οι ρυθμίσεις σου σε αυτόν τον server μένουν ως έχουν. Για να ξαναδοκιμάσεις, διάλεξε το αντίγραφο στη σελίδα Home Control στο HyperNoesis και πάτησε «Επαναφορά»."
     }
   }
 }

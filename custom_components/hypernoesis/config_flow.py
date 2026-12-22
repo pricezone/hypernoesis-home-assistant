@@ -3,8 +3,10 @@
 from collections.abc import Mapping
 import logging
 from operator import attrgetter
+import time
 from typing import Any, override
 
+from aiohttp import ClientError, ClientResponseError
 import voluptuous as vol
 
 from homeassistant.config_entries import (
@@ -34,6 +36,7 @@ from .api import HyperNoesisAuthError, HyperNoesisClient, HyperNoesisError
 from .const import (
     CONF_AREA_HOMES,
     CONF_BASE_URL,
+    CONF_HOME_CONTROL,
     CONF_INSTRUCTIONS,
     CONF_REMOTE_CONTROL,
     CONF_VOICE,
@@ -42,6 +45,7 @@ from .const import (
     DOMAIN,
     LOGGER,
     REMOTE_API_ID,
+    TOKEN_MARGIN_SECONDS,
 )
 from .oauth import (
     HyperNoesisImplementation,
@@ -49,6 +53,7 @@ from .oauth import (
     base_url_from_environment,
     base_url_host,
 )
+from .provision import INSTANCE_ID, async_write_carried_token
 from .remote import default_home_name
 
 
@@ -147,6 +152,74 @@ class HyperNoesisFlowHandler(
             title=title,
             data=data,
             options={CONF_LLM_HASS_API: DEFAULT_LLM_HASS_API},
+        )
+
+    async def async_step_import(self, import_data: dict[str, Any]) -> ConfigFlowResult:
+        """Link a Home Control server with the sign-in HyperNoesis made for it.
+
+        The file can be older than an hour (a server kept in stock), so an
+        expired token is refreshed first, and kept where a restore leaves it
+        before anything else can fail: the refresh spent the file's refresh
+        token. A server that already has an entry (restored from another
+        server's backup) keeps its own sign-in, which the carried token
+        brought up to date: the file's may be spent.
+        """
+        instance_id = str(import_data[INSTANCE_ID])
+        if entries := self._async_current_entries(include_ignore=False):
+            entry = entries[0]
+            if entry.data.get(CONF_HOME_CONTROL) != instance_id:
+                self.hass.config_entries.async_update_entry(
+                    entry, data={**entry.data, CONF_HOME_CONTROL: instance_id}
+                )
+            return self.async_abort(reason="provisioned")
+
+        token: dict[str, Any] = dict(import_data["token"])
+        implementation = HyperNoesisImplementation(self.hass, DEFAULT_BASE_URL)
+        if float(token["expires_at"]) < time.time() + TOKEN_MARGIN_SECONDS:
+            try:
+                token = await implementation.async_refresh_token(token)
+            except ClientResponseError:
+                return self.async_abort(reason="invalid_auth")
+            except ClientError, TimeoutError:
+                return self.async_abort(reason="cannot_connect")
+            await async_write_carried_token(self.hass, None, token)
+
+        access_token = str(token["access_token"])
+
+        async def get_token(refused: str | None) -> str:
+            return access_token
+
+        client = HyperNoesisClient(
+            self.hass, async_get_clientsession(self.hass), DEFAULT_BASE_URL, get_token
+        )
+        try:
+            account = await client.me()
+        except HyperNoesisAuthError:
+            return self.async_abort(reason="invalid_auth")
+        except HyperNoesisError:
+            return self.async_abort(reason="cannot_connect")
+
+        await self.async_set_unique_id(account.user_id)
+        return self.async_create_entry(
+            title="HyperNoesis",
+            data={
+                "auth_implementation": DOMAIN,
+                "token": token,
+                CONF_HOME_CONTROL: instance_id,
+            },
+            # The order of a Home Control server is the consent to control
+            # it from /voice.
+            options={
+                CONF_LLM_HASS_API: DEFAULT_LLM_HASS_API,
+                CONF_REMOTE_CONTROL: True,
+            },
+        )
+
+    @callback
+    def _async_current_entry_for_unique_id(self) -> ConfigEntry | None:
+        """Return the entry of the account in this flow, if there is one."""
+        return self.hass.config_entries.async_entry_for_domain_unique_id(
+            DOMAIN, self.unique_id or ""
         )
 
     @staticmethod
