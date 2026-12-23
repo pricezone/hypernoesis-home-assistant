@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import timedelta
 from http import HTTPStatus
@@ -21,6 +22,7 @@ from pytest_homeassistant_custom_component.test_util.aiohttp import (
 )
 from yarl import URL
 
+from custom_components.hypernoesis.api import HyperNoesisClient
 from custom_components.hypernoesis.const import CONF_REMOTE_CONTROL
 from custom_components.hypernoesis.diagnostics import async_get_config_entry_diagnostics
 from custom_components.hypernoesis.smarthome import (
@@ -262,6 +264,21 @@ async def wait(hass: HomeAssistant, seconds: float) -> None:
     """Let time pass for the timers of Home Assistant and the integration."""
     async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=seconds))
     await hass.async_block_till_done()
+
+
+@contextmanager
+def held_token() -> Generator[tuple[asyncio.Event, asyncio.Event]]:
+    """Hold the token of the Alexa reports; yield (asked, release)."""
+    asked, release = asyncio.Event(), asyncio.Event()
+    token = HyperNoesisClient.token
+
+    async def held(self: HyperNoesisClient, refused: str | None = None) -> str:
+        asked.set()
+        await release.wait()
+        return await token(self, refused)
+
+    with patch.object(HyperNoesisClient, "token", new=held):
+        yield asked, release
 
 
 async def test_discovery_lists_only_safe_devices(
@@ -750,6 +767,44 @@ async def test_google_report_leaves_out_a_device_hidden_meanwhile(
     assert len(sent(aioclient_mock, REPORT_URL)) == count
     # Google is asked to sync after the change of exposure.
     await wait(hass, 16)
+
+
+@pytest.mark.parametrize("report", ["ChangeReport", "AddOrUpdateReport"])
+@pytest.mark.parametrize("meanwhile", ["hidden", "stopped"])
+async def test_alexa_report_checks_again_after_its_token(
+    hass: HomeAssistant,
+    aioclient_mock: AiohttpClientMocker,
+    smarthome: HyperNoesisSmartHome,
+    report: str,
+    meanwhile: str,
+) -> None:
+    """A device hidden, or the entry stopped, while a report waits for its token."""
+    await link(smarthome, alexa=True, google=False)
+    await discover(smarthome)
+    entity_id = KITCHEN_LIGHT if report == "ChangeReport" else BEDROOM_LIGHT
+
+    with held_token() as (asked, release):
+        if report == "ChangeReport":
+            hass.states.async_set(
+                KITCHEN_LIGHT, "on", {"friendly_name": "Kitchen light"}
+            )
+        else:
+            async_expose_entity(hass, "conversation", BEDROOM_LIGHT, True)
+            async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=3))
+        async with asyncio.timeout(5):
+            await asked.wait()
+        if meanwhile == "hidden":
+            async_expose_entity(hass, "conversation", entity_id, False)
+        else:
+            await smarthome.async_stop()
+        release.set()
+        await hass.async_block_till_done()
+        await wait(hass, 3)
+
+    events = [call["event"] for call in sent(aioclient_mock, EVENTS_URL)]
+    assert [event for event in events if event["header"]["name"] == report] == []
+    if meanwhile == "stopped":
+        assert events == []
 
 
 async def test_unlinking_google_cancels_a_planned_sync(

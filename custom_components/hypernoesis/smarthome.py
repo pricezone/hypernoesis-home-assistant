@@ -18,7 +18,6 @@ from contextvars import ContextVar
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Final, override
 
-from aiohttp import ClientError
 import voluptuous as vol
 
 from homeassistant.components import conversation
@@ -57,7 +56,6 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.debounce import Debouncer
 from homeassistant.helpers.significant_change import create_checker
 from homeassistant.helpers.storage import Store
-from homeassistant.util.json import json_loads_object
 
 from .api import HyperNoesisAuthError, HyperNoesisClient, HyperNoesisError
 from .const import DOMAIN, LOGGER
@@ -89,7 +87,6 @@ NEVER_COVER_CLASSES: Final = frozenset({"door", "garage", "gate"})
 # Home Assistant Cloud uses the same: Alexa does not tell the locale.
 ALEXA_LOCALE: Final = "en-US"
 DOORBELL_INTERFACE: Final = "Alexa.DoorbellEventSource"
-REPORT_TIMEOUT: Final = 10.0
 # Changes to the exposed devices are sent together after this pause.
 SYNC_COOLDOWN = 2.0
 
@@ -171,7 +168,6 @@ ALEXA_TOKEN_KEYS: Final = frozenset({"scope", "grantee"})
 ALEXA_GRANT_CODE: Final = "redacted"
 # What a Google report carries, by device.
 GOOGLE_REPORT_KEYS: Final = ("states", "notifications")
-
 
 # The Google agent user of the request being handled: the person who asked.
 _AGENT_USER: ContextVar[str | None] = ContextVar(f"{DOMAIN}_agent_user", default=None)
@@ -322,7 +318,12 @@ class HyperNoesisAlexaConfig(alexa_config.AbstractConfig):
 
     @override
     async def async_get_access_token(self) -> str | None:
-        """Return the integration's own access token for HyperNoesis."""
+        """Return the integration's own access token for HyperNoesis.
+
+        Once stopped there is none, also for a report that waited for it.
+        """
+        if self._stopped:
+            raise NoTokenAvailable
         refused, self._refused = self._refused, None
         try:
             self._token = await self._client.token(refused)
@@ -330,6 +331,8 @@ class HyperNoesisAlexaConfig(alexa_config.AbstractConfig):
             raise RequireRelink from err
         except HyperNoesisError as err:
             raise NoTokenAvailable from err
+        if self._stopped:
+            raise NoTokenAvailable
         return self._token
 
     async def async_set_linked(self, linked: bool) -> None:
@@ -375,27 +378,64 @@ class HyperNoesisAlexaConfig(alexa_config.AbstractConfig):
     async def async_send_changes(
         self, to_update: list[str], to_remove: list[str]
     ) -> None:
-        """Tell Alexa about devices exposed, changed or no longer exposed."""
-        if self._stopped or not self.is_reporting_states:
-            return
-        for send, entity_ids in (
-            (alexa_state_report.async_send_add_or_update_message, to_update),
-            (alexa_state_report.async_send_delete_message, to_remove),
+        """Tell Alexa about devices exposed, changed or no longer exposed.
+
+        Adapted from async_send_add_or_update_message and
+        async_send_delete_message in Home Assistant's alexa/state_report.py:
+        the devices are checked again after the wait for the token.
+        """
+        for name, entity_ids in (
+            ("AddOrUpdateReport", to_update),
+            ("DeleteReport", to_remove),
         ):
-            if not entity_ids:
+            if not entity_ids or not self._may_report():
                 continue
             try:
-                async with asyncio.timeout(REPORT_TIMEOUT):
-                    response = await send(self.hass, self, entity_ids)
-                    status, text = response.status, await response.text()
-            except TimeoutError, ClientError, NoTokenAvailable, RequireRelink:
-                LOGGER.debug("A change of the devices did not reach Alexa")
+                token = await self.async_get_access_token()
+            except NoTokenAvailable, RequireRelink:
+                LOGGER.debug("No token for a change of the devices for Alexa")
                 return
-            try:
-                answer: dict[str, Any] | None = json_loads_object(text)
-            except ValueError:
-                answer = None
-            await self._async_check_answer(status, answer)
+            # The exposure, the links or the entry may have changed meanwhile.
+            if not self._may_report():
+                return
+            if name == "AddOrUpdateReport":
+                endpoints = self._discovery_endpoints(entity_ids)
+            else:
+                endpoints = [
+                    {"endpointId": self.generate_alexa_id(entity_id)}
+                    for entity_id in entity_ids
+                    if entity_id.split(".", 1)[0] in alexa_entities.ENTITY_ADAPTERS
+                ]
+            if not endpoints:
+                continue
+            message = alexa_state_report.AlexaResponse(
+                name=name,
+                namespace="Alexa.Discovery",
+                payload={
+                    "endpoints": endpoints,
+                    "scope": {"type": "BearerToken", "token": token},
+                },
+            )
+            await self._async_send_event(message.serialize())
+
+    def _may_report(self) -> bool:
+        """Return if a report may go out now."""
+        return not self._stopped and self.is_reporting_states
+
+    def _discovery_endpoints(self, entity_ids: list[str]) -> list[dict[str, Any]]:
+        """Return the discovery endpoints of the devices still exposed."""
+        endpoints = []
+        for entity_id in entity_ids:
+            domain = entity_id.split(".", 1)[0]
+            if (
+                domain not in alexa_entities.ENTITY_ADAPTERS
+                or (state := self.hass.states.get(entity_id)) is None
+                or not self.should_expose(entity_id)
+            ):
+                continue
+            entity = alexa_entities.ENTITY_ADAPTERS[domain](self.hass, self, state)
+            endpoints.append(entity.serialize_discovery())
+        return endpoints
 
     async def _async_listen_states(self) -> CALLBACK_TYPE:
         """Send a ChangeReport for each significant change of an exposed device.
@@ -434,17 +474,19 @@ class HyperNoesisAlexaConfig(alexa_config.AbstractConfig):
             properties = list(entity.serialize_properties())
             if not checker.async_is_significant_change(new_state, extra_arg=properties):
                 return
-            await self._async_send_change_report(entity.alexa_id(), properties)
+            await self._async_send_change_report(
+                new_state.entity_id, entity.alexa_id(), properties
+            )
 
         return self.hass.bus.async_listen(
             EVENT_STATE_CHANGED, state_listener, event_filter=state_filter
         )
 
     async def _async_send_change_report(
-        self, endpoint_id: str, properties: list[dict[str, Any]]
+        self, entity_id: str, endpoint_id: str, properties: list[dict[str, Any]]
     ) -> None:
         """Send one ChangeReport, as Home Assistant builds it."""
-        if self._stopped:
+        if not self._may_report():
             return
         try:
             token = await self.async_get_access_token()
@@ -452,7 +494,8 @@ class HyperNoesisAlexaConfig(alexa_config.AbstractConfig):
             # The next change tries again; a lost sign-in has started reauth.
             LOGGER.debug("No token for an Alexa report")
             return
-        if self._stopped:
+        # The exposure, the links or the entry may have changed meanwhile.
+        if not self._may_report() or not self.should_expose(entity_id):
             return
         message = alexa_state_report.AlexaResponse(
             name="ChangeReport",
@@ -465,9 +508,13 @@ class HyperNoesisAlexaConfig(alexa_config.AbstractConfig):
             },
         )
         message.set_endpoint_full(token, endpoint_id)
+        await self._async_send_event(message.serialize())
+
+    async def _async_send_event(self, event: dict[str, Any]) -> None:
+        """Send an event to HyperNoesis, which passes it on to Amazon."""
         try:
             status, answer = await self._client.smarthome_report(
-                ALEXA_EVENTS_PATH, message.serialize()
+                ALEXA_EVENTS_PATH, event
             )
         except HyperNoesisError:
             LOGGER.debug("An Alexa report did not reach HyperNoesis")

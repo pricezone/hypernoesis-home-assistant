@@ -20,10 +20,12 @@ parts were changed to fit this integration:
   callback, after the tests of Home Assistant's OAuth integrations.
 - custom_components/hypernoesis/smarthome.py: the Alexa and Google Home
   configurations that Home Assistant's own handlers run with, after
-  CloudAlexaConfig and CloudGoogleConfig of Home Assistant Cloud; and the
+  CloudAlexaConfig and CloudGoogleConfig of Home Assistant Cloud; the
   listener that sends an Alexa ChangeReport for each significant state change,
   after async_enable_proactive_mode and async_send_changereport_message of
-  Home Assistant's Alexa integration.
+  Home Assistant's Alexa integration; and the AddOrUpdateReport and
+  DeleteReport senders, after async_send_add_or_update_message and
+  async_send_delete_message of the same integration.
 
 The tests use pytest-homeassistant-custom-component
 (https://github.com/MatthewFlamm/pytest-homeassistant-custom-component),
