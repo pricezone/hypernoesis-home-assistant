@@ -4,6 +4,7 @@ from collections.abc import Generator
 from dataclasses import replace
 from datetime import timedelta
 from http import HTTPStatus
+import json
 from typing import Any
 from unittest.mock import patch
 
@@ -28,6 +29,7 @@ from custom_components.hypernoesis.smarthome import (
     async_may_expose,
     google_store_key,
 )
+from homeassistant.components.alexa import smart_home as alexa_smart_home
 from homeassistant.components.homeassistant.const import DATA_EXPOSED_ENTITIES
 from homeassistant.components.homeassistant.exposed_entities import (
     async_expose_entity,
@@ -407,6 +409,50 @@ async def test_ids_in_another_case_are_refused(
         assert not async_may_expose(hass, entity_id)
         with pytest.raises(HomeAssistantError):
             async_get_entity_settings(hass, entity_id)
+
+
+async def test_alexa_tokens_stay_out(
+    hass: HomeAssistant, smarthome: HyperNoesisSmartHome
+) -> None:
+    """Home Assistant's handler never gets a token, so none goes back out."""
+    handle_message = alexa_smart_home.async_handle_message
+    seen: list[Any] = []
+
+    async def handle(*args: Any, **kwargs: Any) -> Any:
+        seen.append(args[2])
+        return await handle_message(*args, **kwargs)
+
+    accept_grant = alexa_directive(
+        "Alexa.Authorization",
+        "AcceptGrant",
+        payload={
+            "grant": {"type": "OAuth2.AuthorizationCode", "code": "code-1"},
+            "grantee": {"type": "BearerToken", "token": "amazon-token"},
+        },
+    )
+    with patch.object(alexa_smart_home, "async_handle_message", new=handle):
+        answers = [
+            await alexa(smarthome, message)
+            for message in (
+                alexa_directive("Alexa.PowerController", "TurnOn", KITCHEN_LIGHT),
+                alexa_directive("Alexa.PowerController", "TurnOn", FRONT_LOCK),
+                alexa_directive("Alexa.Discovery", "Discover"),
+                accept_grant,
+            )
+        ]
+
+    assert len(seen) == 4
+    for message in (*seen, *answers):
+        assert "amazon-token" not in json.dumps(message)
+        assert '"scope"' not in json.dumps(message)
+    assert answers[0]["event"]["header"]["name"] == "Response"
+    assert answers[0]["event"]["endpoint"] == {
+        "endpointId": "light#kitchen_light",
+        "cookie": {},
+    }
+    assert answers[1]["event"]["payload"]["type"] == "NO_SUCH_ENDPOINT"
+    assert answers[2]["event"]["payload"]["endpoints"]
+    assert answers[3]["event"]["header"]["name"] == "AcceptGrant.Response"
 
 
 @pytest.mark.parametrize(

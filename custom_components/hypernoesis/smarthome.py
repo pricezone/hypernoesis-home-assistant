@@ -113,6 +113,10 @@ GOOGLE_SCHEMA: Final = vol.Schema(
     },
     extra=vol.ALLOW_EXTRA,
 )
+# Bearer tokens of the person in an Alexa directive. HyperNoesis replaces
+# them before the relay; the home never needs them, so they are dropped too.
+ALEXA_TOKEN_KEYS: Final = frozenset({"scope", "grantee"})
+
 
 # The Google agent user of the request being handled: the person who asked.
 _AGENT_USER: ContextVar[str | None] = ContextVar(f"{DOMAIN}_agent_user", default=None)
@@ -703,7 +707,7 @@ class HyperNoesisSmartHome:
         """Answer an Alexa directive with Home Assistant's handler."""
         try:
             return await alexa_smart_home.async_handle_message(
-                self.hass, self.alexa, message
+                self.hass, self.alexa, _without_tokens(message)
             )
         except Exception as err:
             # Only a malformed directive gets here; the handler answers errors.
@@ -848,6 +852,26 @@ def _without_refused(
         for command in payload.get("commands", [])
     ]
     return {**payload, "commands": commands}, refused
+
+
+def _without_tokens(message: dict[str, Any]) -> dict[str, Any]:
+    """Return an Alexa directive without the person's tokens.
+
+    Home Assistant copies the endpoint of a directive into its answer, so a
+    token left in it would go back out too.
+    """
+    directive = message.get("directive")
+    if not isinstance(directive, dict):
+        return message
+    directive = dict(directive)
+    for key in ("endpoint", "payload"):
+        if isinstance(part := directive.get(key), dict):
+            directive[key] = {
+                name: value
+                for name, value in part.items()
+                if name not in ALEXA_TOKEN_KEYS
+            }
+    return {**message, "directive": directive}
 
 
 def _add_refused(intent: str, payload: dict[str, Any], refused: list[str]) -> None:
