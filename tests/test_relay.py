@@ -27,13 +27,21 @@ from custom_components.hypernoesis.const import (
     REMOTE_API_ID,
 )
 from custom_components.hypernoesis.diagnostics import async_get_config_entry_diagnostics
-from custom_components.hypernoesis.relay import USER_AGENT, RelayState, token_expiry
+from custom_components.hypernoesis.relay import (
+    MAX_MESSAGE_BYTES,
+    MAX_SMARTHOME_RESULT_BYTES,
+    USER_AGENT,
+    RelayState,
+    token_expiry,
+)
+from custom_components.hypernoesis.smarthome import HyperNoesisSmartHome
 from homeassistant.components.homeassistant.exposed_entities import async_expose_entity
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_LLM_HASS_API, __version__ as HA_VERSION
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import issue_registry as ir, llm
+from homeassistant.helpers.json import json_dumps
 
 from .conftest import API_URL, NEW_TOKEN, TOKEN_URL, calls
 from .remote_home import (
@@ -856,6 +864,30 @@ async def test_smarthome_through_the_relay(
         refused = await connected.platform(request_id, method, params)
         assert refused["error"]["code"] == "smarthome.error"
         assert "result" not in refused
+
+
+async def test_smarthome_answer_size(
+    hass: HomeAssistant, home: Home, connected: Connection
+) -> None:
+    """A discovery or SYNC of a large home fits; a larger answer is refused."""
+    empty = len(json_dumps({"response": ""}).encode())
+    for request_id, size in (
+        ("s-8", MAX_SMARTHOME_RESULT_BYTES),
+        ("s-9", MAX_SMARTHOME_RESULT_BYTES + 1),
+    ):
+        answer = {"response": "x" * (size - empty)}
+        assert len(json_dumps(answer).encode()) == size
+        with patch.object(HyperNoesisSmartHome, "async_handle", return_value=answer):
+            response = await connected.platform(
+                request_id, "smarthome.alexa", {"message": {}}
+            )
+        if size <= MAX_SMARTHOME_RESULT_BYTES:
+            assert response["result"] == answer
+            # The whole message stays within the relay's limit.
+            assert len(json.dumps(response).encode()) < MAX_MESSAGE_BYTES
+        else:
+            assert response["error"]["code"] == "smarthome.error"
+            assert "result" not in response
 
 
 async def test_smarthome_links_read_again_after_a_reconnect(

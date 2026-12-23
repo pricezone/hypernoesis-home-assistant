@@ -120,6 +120,9 @@ MAX_VERSION_CHARS: Final = 40
 MAX_ID_CHARS: Final = 64
 MAX_ERROR_MESSAGE_CHARS: Final = 500
 MAX_RESULT_BYTES: Final = 512 * 1024
+# An Alexa discovery or a Google SYNC of a large home; the rest of the
+# response message fits in what is left of the relay's limit.
+MAX_SMARTHOME_RESULT_BYTES: Final = 960 * 1024
 # Room for the other fields of a hello.
 MESSAGE_MARGIN_BYTES: Final = 4 * 1024
 
@@ -635,7 +638,7 @@ class HyperNoesisRelay:
         except SmartHomeRequestError as err:
             raise RemoteToolError(err.code, str(err)) from err
         encoded = json_dumps(result)
-        if len(encoded.encode()) > MAX_RESULT_BYTES:
+        if len(encoded.encode()) > MAX_SMARTHOME_RESULT_BYTES:
             raise RemoteToolError(CODE_SMARTHOME_ERROR, "The answer is too large.")
         return json.loads(encoded)
 
