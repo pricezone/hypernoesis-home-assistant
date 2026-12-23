@@ -53,17 +53,24 @@ account and add credits at [www.hypernoesis.ai](https://www.hypernoesis.ai).
 ## Requirements
 
 - Home Assistant 2026.8.3 or newer.
-- [HACS](https://hacs.xyz).
+- The Marketplace, which Home Assistant 2026.11 and newer carry built in. On
+  older versions, [HACS](https://hacs.xyz).
 - A HyperNoesis account.
 
 ## Install
 
-1. In Home Assistant, open **HACS**.
+1. In Home Assistant, open the **Marketplace** from the sidebar. Before 2026.11,
+   open **HACS**.
 2. Open the menu (⋮) at the top right and choose **Custom repositories**.
-3. Enter `https://github.com/pricezone/hypernoesis-home-assistant`, choose the
-   type **Integration** and select **Add**.
-4. Search for **HyperNoesis Voice**, open it and select **Download**.
+3. Add `https://github.com/pricezone/hypernoesis-home-assistant` with the type
+   **Integration**. The Marketplace asks you once to connect your GitHub
+   account.
+4. Search for **HyperNoesis Voice**, open it and select **Install** (in HACS:
+   **Download**).
 5. Restart Home Assistant.
+
+Home Assistant 2026.11 and newer replace HACS with the Marketplace and delete a
+separately installed HACS. The Marketplace takes over what HACS installed.
 
 ## Connect your account
 
@@ -279,8 +286,8 @@ used today**. They update once a day.
    Home Assistant and asks HyperNoesis to end that sign-in.
 2. If you want, delete the **HyperNoesis** assistant in **Settings → Voice
    assistants**. Choose another preferred assistant first if it was preferred.
-3. In HACS, open **HyperNoesis Voice** and choose **Remove**, then restart Home
-   Assistant.
+3. In the Marketplace, open **HyperNoesis Voice** and choose **Uninstall** (in
+   HACS: **Remove**), then restart Home Assistant.
 
 ## For developers
 
