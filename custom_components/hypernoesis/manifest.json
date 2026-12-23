@@ -1,6 +1,10 @@
 {
   "domain": "hypernoesis",
   "name": "HyperNoesis Voice",
+  "after_dependencies": [
+    "alexa",
+    "google_assistant"
+  ],
   "codeowners": [
     "@pricezone"
   ],

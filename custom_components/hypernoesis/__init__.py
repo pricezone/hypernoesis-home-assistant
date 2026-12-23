@@ -46,6 +46,7 @@ from .relay import (
     relay_url_from_environment,
 )
 from .remote import async_disable_remote_api, async_enable_remote_api
+from .smarthome import HyperNoesisSmartHome, async_remove_stores
 
 PLATFORMS = [Platform.CONVERSATION, Platform.SENSOR, Platform.STT, Platform.TTS]
 
@@ -62,6 +63,7 @@ class HyperNoesisData:
     coordinator: HyperNoesisCoordinator
     voices: list[Voice]
     relay: HyperNoesisRelay | None = None
+    smarthome: HyperNoesisSmartHome | None = None
 
 
 type HyperNoesisConfigEntry = ConfigEntry[HyperNoesisData]
@@ -124,7 +126,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: HyperNoesisConfigEntry) 
             entry, data={**entry.data, CONF_PIPELINE_CREATED: True}
         )
 
-    _async_start_relay(hass, entry)
+    await _async_start_relay(hass, entry)
     _async_watch_backups(hass, entry)
     async_carry_token(hass, entry)
     entry.async_create_background_task(
@@ -163,9 +165,13 @@ def _async_watch_backups(hass: HomeAssistant, entry: HyperNoesisConfigEntry) -> 
     entry.async_on_unload(entry.async_on_state_change(state_changed))
 
 
-@callback
-def _async_start_relay(hass: HomeAssistant, entry: HyperNoesisConfigEntry) -> None:
-    """Connect to the relay when control from /voice is on."""
+async def _async_start_relay(
+    hass: HomeAssistant, entry: HyperNoesisConfigEntry
+) -> None:
+    """Connect to the relay when control from /voice is on.
+
+    Alexa and Google Home reach the home through the relay too.
+    """
     if not entry.options.get(CONF_REMOTE_CONTROL):
         async_delete_relay_issues(hass, entry.entry_id)
         return
@@ -184,6 +190,9 @@ def _async_start_relay(hass: HomeAssistant, entry: HyperNoesisConfigEntry) -> No
     api = async_enable_remote_api(
         hass, entry.entry_id, entry.options.get(CONF_AREA_HOMES, {})
     )
+    smarthome = HyperNoesisSmartHome(hass, entry, entry.runtime_data.client)
+    await smarthome.async_start()
+    entry.runtime_data.smarthome = smarthome
     relay = HyperNoesisRelay(
         hass,
         entry,
@@ -191,6 +200,7 @@ def _async_start_relay(hass: HomeAssistant, entry: HyperNoesisConfigEntry) -> No
         api,
         url=url,
         token_expires_at=lambda: entry.data.get("token", {}).get("expires_at"),
+        smarthome=smarthome,
     )
     entry.runtime_data.relay = relay
     relay.async_start()
@@ -204,6 +214,9 @@ async def async_unload_entry(
         # Turning control from /voice off closes the connection at once.
         await relay.async_stop()
         entry.runtime_data.relay = None
+    if (smarthome := entry.runtime_data.smarthome) is not None:
+        await smarthome.async_stop()
+        entry.runtime_data.smarthome = None
     async_disable_remote_api(hass, entry.entry_id)
     if unloaded := await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         ir.async_delete_issue(hass, DOMAIN, no_credits_issue_id(entry.entry_id))
@@ -215,6 +228,7 @@ async def async_remove_entry(
 ) -> None:
     """Tell the server to forget the sign-in of a removed entry."""
     async_delete_relay_issues(hass, entry.entry_id)
+    await async_remove_stores(hass, entry.entry_id)
     if refresh_token := entry.data.get("token", {}).get("refresh_token"):
         await async_revoke_refresh_token(
             hass, entry.data.get(CONF_BASE_URL, DEFAULT_BASE_URL), refresh_token

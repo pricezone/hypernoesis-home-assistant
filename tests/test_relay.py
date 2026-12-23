@@ -35,7 +35,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import issue_registry as ir, llm
 
-from .conftest import NEW_TOKEN, TOKEN_URL, calls
+from .conftest import API_URL, NEW_TOKEN, TOKEN_URL, calls
 from .remote_home import (
     BEDROOM_LIGHT,
     KITCHEN_LIGHT,
@@ -416,6 +416,9 @@ async def test_request_errors(
     """Requests that cannot run get an error code each."""
     unknown_method = await connected.request("r-4", "HassTurnOn", {}, method="state")
     assert unknown_method["error"]["code"] == "request.unknown_method"
+    # Alexa and Google Home did not change the answer to an unknown method.
+    unknown_smarthome = await connected.platform("r-4b", "smarthome.other", {})
+    assert unknown_smarthome["error"]["code"] == "request.unknown_method"
 
     await connected.ws.send_json({"type": "request", "id": "r-5", "method": "tool"})
     assert (await connected.next("response"))["error"]["code"] == "request.invalid"
@@ -795,3 +798,81 @@ async def test_platform_requests_need_this_home_control(
     unnamed = await connected.platform("p-3", "areas.get", {})
     assert unnamed["error"]["code"] == "home.other"
     assert setup_integration.options.get(CONF_AREA_HOMES, {}) == {}
+
+
+async def test_smarthome_through_the_relay(
+    hass: HomeAssistant,
+    home: Home,
+    connected: Connection,
+    setup_integration: MockConfigEntry,
+) -> None:
+    """Alexa, Google Home and the links reach the home, also without Home Control."""
+    discovery = {
+        "directive": {
+            "header": {
+                "namespace": "Alexa.Discovery",
+                "name": "Discover",
+                "messageId": "message-1",
+                "payloadVersion": "3",
+            },
+            "payload": {"scope": {"type": "BearerToken", "token": "amazon-token"}},
+        }
+    }
+    alexa = await connected.platform("s-1", "smarthome.alexa", {"message": discovery})
+    endpoints = alexa["result"]["response"]["event"]["payload"]["endpoints"]
+    assert "light#kitchen_light" in {endpoint["endpointId"] for endpoint in endpoints}
+    assert "lock#front_lock" not in json.dumps(alexa)
+
+    google = await connected.platform(
+        "s-2",
+        "smarthome.google",
+        {
+            "message": {
+                "requestId": "request-1",
+                "inputs": [{"intent": "action.devices.SYNC"}],
+            },
+            "agentUserId": "person-1",
+        },
+    )
+    payload = google["result"]["response"]["payload"]
+    assert payload["agentUserId"] == "person-1"
+    assert KITCHEN_LIGHT in {device["id"] for device in payload["devices"]}
+
+    links = await connected.platform(
+        "s-3", "smarthome.links", {"alexa": True, "google": False}
+    )
+    assert links == {"type": "response", "id": "s-3", "result": {"ok": True}}
+    smarthome = setup_integration.runtime_data.smarthome
+    assert smarthome is not None
+    assert smarthome.alexa.linked
+    assert not smarthome.google.linked
+
+    for request_id, method, params in (
+        ("s-4", "smarthome.links", {"alexa": True}),
+        ("s-5", "smarthome.alexa", ["x"]),
+        ("s-6", "smarthome.google", {"message": {}}),
+        ("s-7", "smarthome.alexa", {"message": {"directive": {}}}),
+    ):
+        refused = await connected.platform(request_id, method, params)
+        assert refused["error"]["code"] == "smarthome.error"
+        assert "result" not in refused
+
+
+async def test_smarthome_links_read_again_after_a_reconnect(
+    hass: HomeAssistant,
+    aioclient_mock: AiohttpClientMocker,
+    connected: Connection,
+    relay: FakeRelay,
+) -> None:
+    """The relay cannot pass on the links of a new hello, so /me is read again."""
+    me = f"{API_URL}/me"
+    assert len(calls(aioclient_mock, "GET", me)) == 1
+
+    await connected.ws.close(code=1011)
+    connection = await relay.connection()
+    await connection.next("hello")
+    for _ in range(int(WAIT / 0.01)):
+        if len(calls(aioclient_mock, "GET", me)) == 2:
+            break
+        await asyncio.sleep(0.01)
+    assert len(calls(aioclient_mock, "GET", me)) == 2

@@ -13,8 +13,9 @@ import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 MANIFEST = ROOT / "custom_components" / "hypernoesis" / "manifest.json"
-# Loaded by the tests but not listed as dependencies in our manifest.
-EXTRA_DOMAINS = ("diagnostics", "repairs", "sensor")
+# Loaded by the tests but not listed as dependencies in our manifest. Alexa
+# and Google Home import the camera integration.
+EXTRA_DOMAINS = ("camera", "diagnostics", "repairs", "sensor")
 
 
 def main() -> None:
@@ -27,7 +28,12 @@ def main() -> None:
 
     seen: set[str] = set()
     requirements: set[str] = set()
-    pending = [*own.get("dependencies", []), *EXTRA_DOMAINS]
+    # Our after_dependencies are imported, so their requirements count too.
+    pending = [
+        *own.get("dependencies", []),
+        *own.get("after_dependencies", []),
+        *EXTRA_DOMAINS,
+    ]
     while pending:
         domain = pending.pop()
         if domain in seen:

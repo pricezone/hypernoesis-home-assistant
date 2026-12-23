@@ -1,0 +1,707 @@
+"""Tests of Alexa and Google Home through the relay."""
+
+from collections.abc import Generator
+from dataclasses import replace
+from datetime import timedelta
+from http import HTTPStatus
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    async_fire_time_changed,
+)
+from pytest_homeassistant_custom_component.test_util.aiohttp import (
+    AiohttpClientMocker,
+    AiohttpClientMockResponse,
+)
+from yarl import URL
+
+from custom_components.hypernoesis.const import CONF_REMOTE_CONTROL
+from custom_components.hypernoesis.diagnostics import async_get_config_entry_diagnostics
+from custom_components.hypernoesis.smarthome import (
+    CODE_ERROR,
+    HyperNoesisSmartHome,
+    SmartHomeRequestError,
+    alexa_store_key,
+    async_may_expose,
+    google_store_key,
+)
+from homeassistant.components.homeassistant.exposed_entities import async_expose_entity
+from homeassistant.const import CONF_LLM_HASS_API
+from homeassistant.core import HomeAssistant
+from homeassistant.util import dt as dt_util
+
+from .conftest import API_URL, BASE_URL, ME, VOICES, calls
+from .remote_home import (
+    BACK_DOOR,
+    BEDROOM_LIGHT,
+    EXCLUDED,
+    FRONT_LOCK,
+    GARAGE_DOOR,
+    GARAGE_HEATER,
+    GARDEN_GATE,
+    HOME_ALARM,
+    KITCHEN_LIGHT,
+    OPEN_GATE_SCRIPT,
+    Home,
+    add_entity,
+    async_setup_home,
+)
+
+EVENTS_URL = f"{API_URL}/smarthome/alexa/events"
+REPORT_URL = f"{API_URL}/smarthome/google/report"
+SYNC_URL = f"{API_URL}/smarthome/google/sync"
+PERSON = "person-1"
+SKILL_DISABLED = {
+    "payload": {
+        "code": "SKILL_DISABLED_EXCEPTION",
+        "description": "Nobody has the skill linked.",
+    }
+}
+# Never listed or controlled, whatever the rules of /voice allow.
+NEVER = (FRONT_LOCK, HOME_ALARM, GARAGE_DOOR, GARDEN_GATE, BACK_DOOR)
+
+
+class Answers:
+    """Answer the reports sent to one URL; the answer can change."""
+
+    def __init__(self) -> None:
+        """Answer that the report was taken."""
+        self.status = HTTPStatus.ACCEPTED
+        self.body: dict[str, Any] | None = None
+
+    async def __call__(
+        self, method: str, url: URL, data: Any
+    ) -> AiohttpClientMockResponse:
+        """Return the current answer."""
+        return AiohttpClientMockResponse(
+            method, url, status=self.status, json=self.body
+        )
+
+
+@pytest.fixture
+def entry_options() -> dict[str, Any]:
+    """Turn control from /voice on, which carries Alexa and Google Home."""
+    return {CONF_LLM_HASS_API: ["assist"], CONF_REMOTE_CONTROL: True}
+
+
+@pytest.fixture
+def smart_home_links() -> dict[str, Any] | None:
+    """Return what /me says about the links; None leaves the field out."""
+    return None
+
+
+@pytest.fixture
+def mock_api(
+    aioclient_mock: AiohttpClientMocker, smart_home_links: dict[str, Any] | None
+) -> AiohttpClientMocker:
+    """Answer the account and voice requests."""
+    me = ME if smart_home_links is None else {**ME, "smartHome": smart_home_links}
+    aioclient_mock.get(f"{API_URL}/me", json=me)
+    aioclient_mock.get(f"{API_URL}/voices", json=VOICES)
+    return aioclient_mock
+
+
+@pytest.fixture
+def answers(aioclient_mock: AiohttpClientMocker) -> dict[str, Answers]:
+    """Answer the reports for Alexa and Google Home."""
+    result = {url: Answers() for url in (EVENTS_URL, REPORT_URL, SYNC_URL)}
+    for url, answer in result.items():
+        aioclient_mock.post(url, side_effect=answer)
+    return result
+
+
+@pytest.fixture(autouse=True)
+def no_relay_connection() -> Generator[None]:
+    """Keep the relay from connecting; these tests call the smart home directly."""
+    with patch("custom_components.hypernoesis.relay.HyperNoesisRelay.async_start"):
+        yield
+
+
+@pytest.fixture
+async def home(hass: HomeAssistant) -> Home:
+    """Set up the test home before the integration."""
+    return await async_setup_home(hass)
+
+
+@pytest.fixture
+async def smarthome(
+    hass: HomeAssistant,
+    home: Home,
+    answers: dict[str, Answers],
+    setup_integration: MockConfigEntry,
+) -> HyperNoesisSmartHome:
+    """Return Alexa and Google Home of the entry."""
+    smarthome = setup_integration.runtime_data.smarthome
+    assert smarthome is not None
+    return smarthome
+
+
+def alexa_directive(
+    namespace: str,
+    name: str,
+    entity_id: str | None = None,
+    payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return an Alexa directive as Amazon sends it."""
+    scope = {"type": "BearerToken", "token": "amazon-token"}
+    directive: dict[str, Any] = {
+        "header": {
+            "namespace": namespace,
+            "name": name,
+            "messageId": "message-1",
+            "correlationToken": "correlation-1",
+            "payloadVersion": "3",
+        },
+        "payload": payload if payload is not None else {"scope": scope},
+    }
+    if entity_id is not None:
+        directive["endpoint"] = {
+            "scope": scope,
+            "endpointId": entity_id.replace(".", "#"),
+            "cookie": {},
+        }
+        directive["payload"] = payload or {}
+    return {"directive": directive}
+
+
+def google_request(
+    intent: str, payload: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Return a Google request as Google sends it."""
+    request_input: dict[str, Any] = {"intent": intent}
+    if payload is not None:
+        request_input["payload"] = payload
+    return {"requestId": "request-1", "inputs": [request_input]}
+
+
+def google_execute(*entity_ids: str, on: bool = True) -> dict[str, Any]:
+    """Return an EXECUTE request that turns devices on or off."""
+    return google_request(
+        "action.devices.EXECUTE",
+        {
+            "commands": [
+                {
+                    "devices": [{"id": entity_id} for entity_id in entity_ids],
+                    "execution": [
+                        {
+                            "command": "action.devices.commands.OnOff",
+                            "params": {"on": on},
+                        }
+                    ],
+                }
+            ]
+        },
+    )
+
+
+async def alexa(smarthome: HyperNoesisSmartHome, message: dict[str, Any]) -> Any:
+    """Send an Alexa directive and return the answer."""
+    result = await smarthome.async_handle("smarthome.alexa", {"message": message})
+    return result["response"]
+
+
+async def google(
+    smarthome: HyperNoesisSmartHome, message: dict[str, Any], person: str = PERSON
+) -> Any:
+    """Send a Google request and return the answer."""
+    result = await smarthome.async_handle(
+        "smarthome.google", {"message": message, "agentUserId": person}
+    )
+    return result["response"]
+
+
+async def discover(smarthome: HyperNoesisSmartHome) -> set[str]:
+    """Return the endpoint ids of an Alexa discovery."""
+    response = await alexa(smarthome, alexa_directive("Alexa.Discovery", "Discover"))
+    assert response["event"]["header"]["name"] == "Discover.Response"
+    return {
+        endpoint["endpointId"] for endpoint in response["event"]["payload"]["endpoints"]
+    }
+
+
+async def sync(smarthome: HyperNoesisSmartHome, person: str = PERSON) -> Any:
+    """Return the payload of a Google SYNC."""
+    response = await google(smarthome, google_request("action.devices.SYNC"), person)
+    return response["payload"]
+
+
+async def link(smarthome: HyperNoesisSmartHome, *, alexa: bool, google: bool) -> None:
+    """Tell the home which platforms are linked, as HyperNoesis does."""
+    assert await smarthome.async_handle(
+        "smarthome.links", {"alexa": alexa, "google": google}
+    ) == {"ok": True}
+
+
+def sent(aioclient_mock: AiohttpClientMocker, url: str) -> list[Any]:
+    """Return the reports sent to a URL."""
+    return calls(aioclient_mock, "POST", url)
+
+
+async def wait(hass: HomeAssistant, seconds: float) -> None:
+    """Let time pass for the timers of Home Assistant and the integration."""
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=seconds))
+    await hass.async_block_till_done()
+
+
+async def test_discovery_lists_only_safe_devices(
+    hass: HomeAssistant, smarthome: HyperNoesisSmartHome
+) -> None:
+    """Alexa finds a light and a switch, never a lock, an alarm or a garage door."""
+    endpoints = await discover(smarthome)
+
+    assert {"light#kitchen_light", "switch#garage_heater"} <= endpoints
+    for entity_id in (*EXCLUDED, BEDROOM_LIGHT):
+        assert entity_id.replace(".", "#") not in endpoints
+
+
+async def test_sync_lists_only_safe_devices(
+    hass: HomeAssistant,
+    smarthome: HyperNoesisSmartHome,
+    hass_storage: dict[str, Any],
+) -> None:
+    """Google finds a light and a switch; the person becomes an agent user."""
+    payload = await sync(smarthome)
+
+    devices = {device["id"]: device for device in payload["devices"]}
+    assert payload["agentUserId"] == PERSON
+    assert {KITCHEN_LIGHT, GARAGE_HEATER} <= set(devices)
+    for entity_id in (*EXCLUDED, BEDROOM_LIGHT):
+        assert entity_id not in devices
+    # Nobody linked Google Home yet, so the devices do not report their state.
+    assert devices[KITCHEN_LIGHT]["willReportState"] is False
+    stored = hass_storage[google_store_key(smarthome.entry.entry_id)]
+    assert stored["data"] == {"agent_user_ids": [PERSON]}
+
+
+async def test_never_list_holds_whatever_the_voice_rules(
+    hass: HomeAssistant, smarthome: HyperNoesisSmartHome
+) -> None:
+    """Locks, alarms and garage doors stay out even if /voice allowed them."""
+    with patch(
+        "custom_components.hypernoesis.smarthome.async_is_allowed", return_value=True
+    ):
+        endpoints = await discover(smarthome)
+        devices = {device["id"] for device in (await sync(smarthome))["devices"]}
+        assert async_may_expose(hass, OPEN_GATE_SCRIPT)
+
+    assert "light#kitchen_light" in endpoints
+    for entity_id in NEVER:
+        assert not async_may_expose(hass, entity_id)
+        assert entity_id.replace(".", "#") not in endpoints
+        assert entity_id not in devices
+
+
+async def test_turn_on_through_both(
+    hass: HomeAssistant, home: Home, smarthome: HyperNoesisSmartHome
+) -> None:
+    """A TurnOn of Alexa and an EXECUTE of Google reach the device."""
+    response = await alexa(
+        smarthome, alexa_directive("Alexa.PowerController", "TurnOn", KITCHEN_LIGHT)
+    )
+    await hass.async_block_till_done()
+    assert response["event"]["header"]["name"] == "Response"
+    assert response["event"]["header"]["correlationToken"] == "correlation-1"
+
+    result = await google(smarthome, google_execute(GARAGE_HEATER))
+    await hass.async_block_till_done()
+    [command] = result["payload"]["commands"]
+    assert command["ids"] == [GARAGE_HEATER]
+    assert command["status"] == "SUCCESS"
+
+    reached = {
+        (domain, service, str(target)) for domain, service, target in home.calls()
+    }
+    assert {domain for domain, _, _ in reached} == {"light", "switch"}
+    assert any(KITCHEN_LIGHT in target for _, service, target in reached)
+    assert any(GARAGE_HEATER in target for _, service, target in reached)
+
+
+async def test_devices_outside_the_rules_are_refused(
+    hass: HomeAssistant, home: Home, smarthome: HyperNoesisSmartHome
+) -> None:
+    """Commands for other devices run nothing, also when Google names them."""
+    for entity_id in (FRONT_LOCK, OPEN_GATE_SCRIPT, BEDROOM_LIGHT, GARAGE_DOOR):
+        response = await alexa(
+            smarthome, alexa_directive("Alexa.PowerController", "TurnOff", entity_id)
+        )
+        assert response["event"]["header"]["name"] == "ErrorResponse"
+        assert response["event"]["payload"]["type"] == "NO_SUCH_ENDPOINT"
+
+    result = await google(
+        smarthome,
+        google_execute(FRONT_LOCK, OPEN_GATE_SCRIPT, BEDROOM_LIGHT, KITCHEN_LIGHT),
+    )
+    await hass.async_block_till_done()
+    commands = result["payload"]["commands"]
+    assert [command["status"] for command in commands] == ["SUCCESS", "ERROR"]
+    assert commands[0]["ids"] == [KITCHEN_LIGHT]
+    assert {
+        "ids": [FRONT_LOCK, OPEN_GATE_SCRIPT, BEDROOM_LIGHT],
+        "status": "ERROR",
+        "errorCode": "deviceNotFound",
+    } in commands
+    assert [target for _, _, target in home.calls()] in (
+        [KITCHEN_LIGHT],
+        [[KITCHEN_LIGHT]],
+    )
+
+    query = await google(
+        smarthome,
+        google_request(
+            "action.devices.QUERY",
+            {"devices": [{"id": FRONT_LOCK}, {"id": KITCHEN_LIGHT}]},
+        ),
+    )
+    devices = query["payload"]["devices"]
+    assert devices[FRONT_LOCK] == {
+        "online": False,
+        "status": "ERROR",
+        "errorCode": "deviceNotFound",
+    }
+    assert devices[KITCHEN_LIGHT]["online"] is True
+    assert "isLocked" not in str(query)
+
+
+@pytest.mark.parametrize(
+    "intent", ["action.devices.DISCONNECT", "action.devices.IDENTIFY", "other"]
+)
+async def test_other_google_intents_are_refused(
+    hass: HomeAssistant, smarthome: HyperNoesisSmartHome, intent: str
+) -> None:
+    """Only SYNC, QUERY and EXECUTE reach Home Assistant's handler."""
+    await sync(smarthome)
+
+    response = await google(smarthome, google_request(intent, {}))
+
+    assert response == {
+        "requestId": "request-1",
+        "payload": {"errorCode": "protocolError"},
+    }
+    await link(smarthome, alexa=False, google=True)
+    assert smarthome.google.async_get_agent_users() == (PERSON,)
+
+
+@pytest.mark.parametrize(
+    ("method", "params"),
+    [
+        ("smarthome.alexa", {}),
+        ("smarthome.alexa", {"message": {"directive": {}}}),
+        ("smarthome.alexa", {"message": "Discover"}),
+        ("smarthome.google", {"message": google_request("action.devices.SYNC")}),
+        ("smarthome.google", {"message": {"inputs": []}, "agentUserId": ""}),
+        ("smarthome.links", {"alexa": True}),
+        ("smarthome.links", {"alexa": "yes", "google": False}),
+    ],
+)
+async def test_malformed_requests(
+    hass: HomeAssistant,
+    smarthome: HyperNoesisSmartHome,
+    method: str,
+    params: dict[str, Any],
+) -> None:
+    """A malformed request is refused with the code the platform reads."""
+    with pytest.raises(SmartHomeRequestError) as err:
+        await smarthome.async_handle(method, params)
+    assert err.value.code == CODE_ERROR
+
+
+@pytest.mark.parametrize(
+    ("alexa_linked", "google_linked"),
+    [(True, True), (True, False), (False, True), (False, False)],
+)
+async def test_state_change_reported_for_linked_platforms(
+    hass: HomeAssistant,
+    aioclient_mock: AiohttpClientMocker,
+    smarthome: HyperNoesisSmartHome,
+    alexa_linked: bool,
+    google_linked: bool,
+) -> None:
+    """A state change sends one ChangeReport and one report, if linked."""
+    await link(smarthome, alexa=alexa_linked, google=google_linked)
+    await discover(smarthome)
+    payload = await sync(smarthome)
+    assert all(
+        device["willReportState"] is google_linked for device in payload["devices"]
+    )
+    # Google first reports every state once, a minute after reporting starts.
+    await wait(hass, 61)
+    initial = sent(aioclient_mock, REPORT_URL)
+    assert len(initial) == (1 if google_linked else 0)
+
+    hass.states.async_set(KITCHEN_LIGHT, "on", {"friendly_name": "Kitchen light"})
+    await hass.async_block_till_done()
+    await wait(hass, 2)
+
+    change_reports = sent(aioclient_mock, EVENTS_URL)
+    state_reports = sent(aioclient_mock, REPORT_URL)[len(initial) :]
+    assert len(change_reports) == (1 if alexa_linked else 0)
+    assert len(state_reports) == (1 if google_linked else 0)
+    assert sent(aioclient_mock, SYNC_URL) == []
+    if alexa_linked:
+        event = change_reports[0]["event"]
+        assert event["header"]["namespace"] == "Alexa"
+        assert event["header"]["name"] == "ChangeReport"
+        assert event["endpoint"]["endpointId"] == "light#kitchen_light"
+        assert event["endpoint"]["scope"] == {
+            "type": "BearerToken",
+            "token": "access-1",
+        }
+        properties = event["payload"]["change"]["properties"]
+        assert {"namespace": "Alexa.PowerController", "name": "powerState"} in [
+            {"namespace": prop["namespace"], "name": prop["name"]}
+            for prop in properties
+        ]
+        headers = next(
+            headers
+            for method, url, _, headers in aioclient_mock.mock_calls
+            if method.lower() == "post" and url == URL(EVENTS_URL)
+        )
+        assert headers["Authorization"] == "Bearer access-1"
+    if google_linked:
+        assert state_reports[0] == {
+            "agentUserId": PERSON,
+            "eventId": None,
+            "payload": {
+                "devices": {
+                    "states": {
+                        KITCHEN_LIGHT: {"on": True, "online": True},
+                    }
+                }
+            },
+        }
+
+
+async def test_unlinking_stops_the_reports(
+    hass: HomeAssistant,
+    aioclient_mock: AiohttpClientMocker,
+    smarthome: HyperNoesisSmartHome,
+) -> None:
+    """After the links go off, a state change reaches neither platform."""
+    await link(smarthome, alexa=True, google=True)
+    await discover(smarthome)
+    await sync(smarthome)
+    await wait(hass, 61)
+    before = len(sent(aioclient_mock, REPORT_URL))
+    assert smarthome.alexa.is_reporting_states
+    assert smarthome.google.is_reporting_state
+
+    await link(smarthome, alexa=False, google=False)
+    hass.states.async_set(KITCHEN_LIGHT, "on", {"friendly_name": "Kitchen light"})
+    await hass.async_block_till_done()
+    await wait(hass, 2)
+
+    assert not smarthome.alexa.is_reporting_states
+    assert not smarthome.google.is_reporting_state
+    assert sent(aioclient_mock, EVENTS_URL) == []
+    assert len(sent(aioclient_mock, REPORT_URL)) == before
+
+
+@pytest.mark.parametrize(
+    "body", [SKILL_DISABLED, {"payload": {"code": "SKILL_DISABLED_EXCEPTION"}}]
+)
+async def test_skill_disabled_stops_alexa_reports(
+    hass: HomeAssistant,
+    aioclient_mock: AiohttpClientMocker,
+    answers: dict[str, Answers],
+    smarthome: HyperNoesisSmartHome,
+    body: dict[str, Any],
+) -> None:
+    """Amazon's SKILL_DISABLED_EXCEPTION stops the reports until a new directive."""
+    await link(smarthome, alexa=True, google=False)
+    await discover(smarthome)
+    answers[EVENTS_URL].status = HTTPStatus.FORBIDDEN
+    answers[EVENTS_URL].body = body
+
+    hass.states.async_set(KITCHEN_LIGHT, "on", {"friendly_name": "Kitchen light"})
+    await hass.async_block_till_done()
+    assert len(sent(aioclient_mock, EVENTS_URL)) == 1
+    assert not smarthome.alexa.is_reporting_states
+    assert not smarthome.alexa.authorized
+
+    hass.states.async_set(KITCHEN_LIGHT, "off", {"friendly_name": "Kitchen light"})
+    await hass.async_block_till_done()
+    assert len(sent(aioclient_mock, EVENTS_URL)) == 1
+
+    # Someone linked again: Alexa sends a directive, and the reports restart.
+    answers[EVENTS_URL].status = HTTPStatus.ACCEPTED
+    answers[EVENTS_URL].body = None
+    await discover(smarthome)
+    assert smarthome.alexa.is_reporting_states
+    hass.states.async_set(KITCHEN_LIGHT, "on", {"friendly_name": "Kitchen light"})
+    await hass.async_block_till_done()
+    assert len(sent(aioclient_mock, EVENTS_URL)) == 2
+
+
+async def test_other_alexa_refusals_keep_reporting(
+    hass: HomeAssistant,
+    aioclient_mock: AiohttpClientMocker,
+    answers: dict[str, Answers],
+    smarthome: HyperNoesisSmartHome,
+) -> None:
+    """Any other refusal is logged, and the next change is reported again."""
+    await link(smarthome, alexa=True, google=False)
+    await discover(smarthome)
+    answers[EVENTS_URL].status = HTTPStatus.BAD_GATEWAY
+    answers[EVENTS_URL].body = {"code": "smarthome.upstream"}
+
+    hass.states.async_set(KITCHEN_LIGHT, "on", {"friendly_name": "Kitchen light"})
+    await hass.async_block_till_done()
+    hass.states.async_set(KITCHEN_LIGHT, "off", {"friendly_name": "Kitchen light"})
+    await hass.async_block_till_done()
+
+    assert len(sent(aioclient_mock, EVENTS_URL)) == 2
+    assert smarthome.alexa.is_reporting_states
+
+
+async def test_not_linked_agent_user_is_forgotten(
+    hass: HomeAssistant,
+    answers: dict[str, Answers],
+    smarthome: HyperNoesisSmartHome,
+) -> None:
+    """HyperNoesis's notLinked forgets the agent user; a bare 404 does not."""
+    await link(smarthome, alexa=False, google=True)
+    await sync(smarthome, "person-1")
+    await sync(smarthome, "person-2")
+    message = {"devices": {"states": {KITCHEN_LIGHT: {"on": True}}}}
+
+    answers[REPORT_URL].status = HTTPStatus.NOT_FOUND
+    answers[REPORT_URL].body = None
+    status = await smarthome.google.async_report_state(message, "person-2")
+    assert status == HTTPStatus.BAD_GATEWAY
+    assert smarthome.google.async_get_agent_users() == ("person-1", "person-2")
+
+    answers[REPORT_URL].body = {"code": "smarthome.notLinked"}
+    status = await smarthome.google.async_report_state(message, "person-2")
+    assert status == HTTPStatus.NOT_FOUND
+    assert smarthome.google.async_get_agent_users() == ("person-1",)
+
+    answers[SYNC_URL].status = HTTPStatus.NOT_FOUND
+    answers[SYNC_URL].body = {"code": "smarthome.notLinked"}
+    await smarthome.google.async_sync_entities("person-1")
+    assert smarthome.google.async_get_agent_users() == ()
+
+
+async def test_device_changes_reach_both(
+    hass: HomeAssistant,
+    aioclient_mock: AiohttpClientMocker,
+    smarthome: HyperNoesisSmartHome,
+) -> None:
+    """Exposing a device adds it; a lock never; hiding one deletes it."""
+    await link(smarthome, alexa=True, google=True)
+    await discover(smarthome)
+    await sync(smarthome)
+    await wait(hass, 61)
+
+    add_entity(hass, "lock.shed_lock", "Shed lock", "locked")
+    async_expose_entity(hass, "conversation", BEDROOM_LIGHT, True)
+    await hass.async_block_till_done()
+    await wait(hass, 3)
+
+    events = [call["event"] for call in sent(aioclient_mock, EVENTS_URL)]
+    added = [
+        event for event in events if event["header"]["name"] == "AddOrUpdateReport"
+    ]
+    assert len(added) == 1
+    assert [
+        endpoint["endpointId"] for endpoint in added[0]["payload"]["endpoints"]
+    ] == ["light#bedroom_light"]
+    # Google is asked to sync after Home Assistant's own pause.
+    await wait(hass, 16)
+    assert sent(aioclient_mock, SYNC_URL) == [{"agentUserId": PERSON}]
+
+    async_expose_entity(hass, "conversation", KITCHEN_LIGHT, False)
+    await hass.async_block_till_done()
+    await wait(hass, 3)
+    events = [call["event"] for call in sent(aioclient_mock, EVENTS_URL)]
+    deleted = [event for event in events if event["header"]["name"] == "DeleteReport"]
+    assert [
+        endpoint["endpointId"] for endpoint in deleted[0]["payload"]["endpoints"]
+    ] == ["light#kitchen_light"]
+    assert "shed_lock" not in str(events)
+    await wait(hass, 16)
+    assert len(sent(aioclient_mock, SYNC_URL)) == 2
+
+
+@pytest.mark.parametrize(
+    ("smart_home_links", "alexa_linked", "google_linked"),
+    [
+        (None, False, False),
+        ({}, False, False),
+        ({"alexa": True, "google": False}, True, False),
+        ({"alexa": True, "google": True}, True, True),
+        ({"alexa": "yes", "google": 1}, False, False),
+    ],
+)
+async def test_links_read_from_me(
+    hass: HomeAssistant,
+    smarthome: HyperNoesisSmartHome,
+    alexa_linked: bool,
+    google_linked: bool,
+) -> None:
+    """The links come from /me at setup; a missing field means none."""
+    assert smarthome.alexa.linked is alexa_linked
+    assert smarthome.google.linked is google_linked
+    assert smarthome.google.is_reporting_state is google_linked
+
+
+async def test_links_follow_a_fresh_account(
+    hass: HomeAssistant,
+    smarthome: HyperNoesisSmartHome,
+    setup_integration: MockConfigEntry,
+) -> None:
+    """A later /me changes the links."""
+    coordinator = setup_integration.runtime_data.coordinator
+    coordinator.async_set_updated_data(
+        replace(coordinator.data, smart_home_alexa=True, smart_home_google=True)
+    )
+    await hass.async_block_till_done()
+
+    assert smarthome.alexa.linked
+    assert smarthome.google.linked
+
+
+async def test_unload_and_remove(
+    hass: HomeAssistant,
+    aioclient_mock: AiohttpClientMocker,
+    smarthome: HyperNoesisSmartHome,
+    setup_integration: MockConfigEntry,
+    hass_storage: dict[str, Any],
+) -> None:
+    """Unloading stops the reports; removing the entry deletes its stores."""
+    await link(smarthome, alexa=True, google=True)
+    await discover(smarthome)
+    await sync(smarthome)
+    await wait(hass, 2)
+    assert google_store_key(setup_integration.entry_id) in hass_storage
+    diagnostics = await async_get_config_entry_diagnostics(hass, setup_integration)
+    assert diagnostics["remote_control"]["smart_home"] == {
+        "alexa": {"linked": True, "authorized": True, "reporting": True},
+        "google": {"linked": True, "reporting": True, "agent_users": 1},
+    }
+    assert PERSON not in str(diagnostics)
+
+    assert await hass.config_entries.async_unload(setup_integration.entry_id)
+    assert not smarthome.alexa.is_reporting_states
+    assert not smarthome.google.is_reporting_state
+    hass.states.async_set(KITCHEN_LIGHT, "on", {"friendly_name": "Kitchen light"})
+    await hass.async_block_till_done()
+    await wait(hass, 61)
+    assert sent(aioclient_mock, EVENTS_URL) == []
+    assert sent(aioclient_mock, REPORT_URL) == []
+
+    aioclient_mock.post(f"{BASE_URL}/api/auth/oauth2/revoke")
+    await hass.config_entries.async_remove(setup_integration.entry_id)
+    await hass.async_block_till_done()
+    assert alexa_store_key(setup_integration.entry_id) not in hass_storage
+    assert google_store_key(setup_integration.entry_id) not in hass_storage
+
+
+@pytest.mark.parametrize("entry_options", [{CONF_LLM_HASS_API: ["assist"]}])
+async def test_off_without_control_from_voice(
+    hass: HomeAssistant, home: Home, setup_integration: MockConfigEntry
+) -> None:
+    """Without control from /voice there is no way in, and no smart home."""
+    assert setup_integration.runtime_data.smarthome is None

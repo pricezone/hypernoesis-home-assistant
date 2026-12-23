@@ -18,6 +18,12 @@ parts were changed to fit this integration:
   then setting its conversation agent, after Home Assistant Cloud.
 - tests/test_config_flow.py: following the OAuth sign-in through the external
   callback, after the tests of Home Assistant's OAuth integrations.
+- custom_components/hypernoesis/smarthome.py: the Alexa and Google Home
+  configurations that Home Assistant's own handlers run with, after
+  CloudAlexaConfig and CloudGoogleConfig of Home Assistant Cloud; and the
+  listener that sends an Alexa ChangeReport for each significant state change,
+  after async_enable_proactive_mode and async_send_changereport_message of
+  Home Assistant's Alexa integration.
 
 The tests use pytest-homeassistant-custom-component
 (https://github.com/MatthewFlamm/pytest-homeassistant-custom-component),
