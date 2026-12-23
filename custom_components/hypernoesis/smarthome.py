@@ -169,6 +169,9 @@ ALEXA_TOKEN_KEYS: Final = frozenset({"scope", "grantee"})
 # Stands in for the person's authorization code in an AcceptGrant, which
 # Home Assistant reads but does not use here.
 ALEXA_GRANT_CODE: Final = "redacted"
+# What a Google report carries, by device.
+GOOGLE_REPORT_KEYS: Final = ("states", "notifications")
+
 
 # The Google agent user of the request being handled: the person who asked.
 _AGENT_USER: ContextVar[str | None] = ContextVar(f"{DOMAIN}_agent_user", default=None)
@@ -589,7 +592,14 @@ class HyperNoesisGoogleConfig(google_helpers.AbstractConfig):
     async def async_report_state(
         self, message: dict[str, Any], agent_user_id: str, event_id: str | None = None
     ) -> HTTPStatus:
-        """Send a state report for one agent user through HyperNoesis."""
+        """Send a state report for one agent user through HyperNoesis.
+
+        A device hidden since Home Assistant took its state is left out.
+        """
+        if not self._may_send():
+            return HTTPStatus.SERVICE_UNAVAILABLE
+        if (message := self._without_hidden(message)) is None:
+            return HTTPStatus.OK
         return await self._async_post(
             GOOGLE_REPORT_PATH,
             {"agentUserId": agent_user_id, "eventId": event_id, "payload": message},
@@ -649,6 +659,34 @@ class HyperNoesisGoogleConfig(google_helpers.AbstractConfig):
         self._google_sync_unsub.clear()
         self.async_disable_report_state()
         self.async_deinitialize()
+
+    def _may_send(self) -> bool:
+        """Return if a report or a sync may go out now."""
+        return self._linked and not self._stopped
+
+    def _without_hidden(self, message: dict[str, Any]) -> dict[str, Any] | None:
+        """Return a report without the devices Google may no longer reach.
+
+        None when nothing is left to report.
+        """
+        devices = message.get("devices")
+        if not isinstance(devices, dict):
+            return message
+        kept = {
+            key: part for key, part in devices.items() if key not in GOOGLE_REPORT_KEYS
+        }
+        for key in GOOGLE_REPORT_KEYS:
+            if isinstance(part := devices.get(key), dict) and (
+                shown := {
+                    entity_id: value
+                    for entity_id, value in part.items()
+                    if self.should_expose(entity_id)
+                }
+            ):
+                kept[key] = shown
+        if not any(key in kept for key in GOOGLE_REPORT_KEYS):
+            return None
+        return {**message, "devices": kept}
 
     async def _async_post(
         self, path: str, body: dict[str, Any], agent_user_id: str

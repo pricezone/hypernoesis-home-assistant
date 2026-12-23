@@ -703,6 +703,55 @@ async def test_forbidden_and_hidden_devices_are_never_reported(
         assert entity_id.split(".")[1] not in str(change_reports)
 
 
+async def test_google_report_leaves_out_a_device_hidden_meanwhile(
+    hass: HomeAssistant,
+    aioclient_mock: AiohttpClientMocker,
+    smarthome: HyperNoesisSmartHome,
+) -> None:
+    """A device hidden before Home Assistant's batch goes out is left out of it."""
+    await link(smarthome, alexa=False, google=True)
+    await sync(smarthome)
+    await wait(hass, 61)
+    first = len(sent(aioclient_mock, REPORT_URL))
+
+    hass.states.async_set(KITCHEN_LIGHT, "on", {"friendly_name": "Kitchen light"})
+    heater = hass.states.get(GARAGE_HEATER)
+    assert heater is not None
+    hass.states.async_set(GARAGE_HEATER, "on", heater.attributes)
+    await hass.async_block_till_done()
+    async_expose_entity(hass, "conversation", KITCHEN_LIGHT, False)
+    await hass.async_block_till_done()
+    await wait(hass, 2)
+
+    later = sent(aioclient_mock, REPORT_URL)[first:]
+    assert [report["payload"]["devices"] for report in later] == [
+        {"states": {GARAGE_HEATER: {"on": True, "online": True}}}
+    ]
+
+    # Reports Home Assistant hands over are checked too, notifications included.
+    states = {KITCHEN_LIGHT: {"on": True}, GARAGE_HEATER: {"on": False}}
+    notifications = {FRONT_LOCK: {"LockUnlock": {"priority": 0}}}
+    status = await smarthome.google.async_report_state(
+        {"devices": {"states": states, "notifications": notifications}},
+        PERSON,
+        "event-1",
+    )
+    assert status == HTTPStatus.OK
+    assert sent(aioclient_mock, REPORT_URL)[-1] == {
+        "agentUserId": PERSON,
+        "eventId": "event-1",
+        "payload": {"devices": {"states": {GARAGE_HEATER: {"on": False}}}},
+    }
+    count = len(sent(aioclient_mock, REPORT_URL))
+    status = await smarthome.google.async_report_state(
+        {"devices": {"states": {BEDROOM_LIGHT: {"on": True}}}}, PERSON
+    )
+    assert status == HTTPStatus.OK
+    assert len(sent(aioclient_mock, REPORT_URL)) == count
+    # Google is asked to sync after the change of exposure.
+    await wait(hass, 16)
+
+
 @pytest.mark.parametrize(
     "body", [SKILL_DISABLED, {"payload": {"code": "SKILL_DISABLED_EXCEPTION"}}]
 )
