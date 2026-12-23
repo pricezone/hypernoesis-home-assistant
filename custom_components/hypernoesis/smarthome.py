@@ -166,6 +166,9 @@ GOOGLE_PAYLOAD_SCHEMAS: Final = {
 # Bearer tokens of the person in an Alexa directive. HyperNoesis replaces
 # them before the relay; the home never needs them, so they are dropped too.
 ALEXA_TOKEN_KEYS: Final = frozenset({"scope", "grantee"})
+# Stands in for the person's authorization code in an AcceptGrant, which
+# Home Assistant reads but does not use here.
+ALEXA_GRANT_CODE: Final = "redacted"
 
 # The Google agent user of the request being handled: the person who asked.
 _AGENT_USER: ContextVar[str | None] = ContextVar(f"{DOMAIN}_agent_user", default=None)
@@ -952,10 +955,11 @@ def _without_refused(
 
 
 def _without_tokens(message: dict[str, Any]) -> dict[str, Any]:
-    """Return an Alexa directive without the person's tokens.
+    """Return an Alexa directive without the person's tokens or grant code.
 
     Home Assistant copies the endpoint of a directive into its answer, so a
-    token left in it would go back out too.
+    token left in it would go back out too. It reads the code of an
+    AcceptGrant, so the code is replaced, not dropped.
     """
     directive = message.get("directive")
     if not isinstance(directive, dict):
@@ -968,6 +972,9 @@ def _without_tokens(message: dict[str, Any]) -> dict[str, Any]:
                 for name, value in part.items()
                 if name not in ALEXA_TOKEN_KEYS
             }
+    payload = directive.get("payload")
+    if isinstance(payload, dict) and isinstance(grant := payload.get("grant"), dict):
+        directive["payload"] = {**payload, "grant": {**grant, "code": ALEXA_GRANT_CODE}}
     return {**message, "directive": directive}
 
 

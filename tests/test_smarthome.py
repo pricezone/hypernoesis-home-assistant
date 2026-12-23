@@ -455,7 +455,12 @@ async def test_alexa_tokens_stay_out(
     assert len(seen) == 4
     for message in (*seen, *answers):
         assert "amazon-token" not in json.dumps(message)
+        assert "code-1" not in json.dumps(message)
         assert '"scope"' not in json.dumps(message)
+    # Home Assistant reads the code of an AcceptGrant, so it gets a stand-in.
+    assert seen[3]["directive"]["payload"] == {
+        "grant": {"type": "OAuth2.AuthorizationCode", "code": "redacted"}
+    }
     assert answers[0]["event"]["header"]["name"] == "Response"
     assert answers[0]["event"]["endpoint"] == {
         "endpointId": "light#kitchen_light",
