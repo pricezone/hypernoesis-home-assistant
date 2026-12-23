@@ -639,6 +639,7 @@ class HyperNoesisGoogleConfig(google_helpers.AbstractConfig):
             return
         self._linked = linked
         if not linked:
+            self._async_cancel_syncs()
             self.async_disable_report_state()
             return
         self.async_enable_report_state()
@@ -653,12 +654,16 @@ class HyperNoesisGoogleConfig(google_helpers.AbstractConfig):
         """Stop for good, as the entry unloads: nothing is sent after this."""
         self._stopped = True
         self._linked = False
-        # Home Assistant asks Google to sync a while after a change.
+        self._async_cancel_syncs()
+        self.async_disable_report_state()
+        self.async_deinitialize()
+
+    @callback
+    def _async_cancel_syncs(self) -> None:
+        """Cancel the syncs Home Assistant asks for a while after a change."""
         for unsub in self._google_sync_unsub.values():
             unsub()
         self._google_sync_unsub.clear()
-        self.async_disable_report_state()
-        self.async_deinitialize()
 
     def _may_send(self) -> bool:
         """Return if a report or a sync may go out now."""
@@ -692,7 +697,7 @@ class HyperNoesisGoogleConfig(google_helpers.AbstractConfig):
         self, path: str, body: dict[str, Any], agent_user_id: str
     ) -> HTTPStatus:
         """Send a report; return the status Home Assistant expects."""
-        if self._stopped:
+        if not self._may_send():
             return HTTPStatus.SERVICE_UNAVAILABLE
         try:
             status, answer = await self._client.smarthome_report(path, body)

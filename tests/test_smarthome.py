@@ -752,6 +752,23 @@ async def test_google_report_leaves_out_a_device_hidden_meanwhile(
     await wait(hass, 16)
 
 
+async def test_unlinking_google_cancels_a_planned_sync(
+    hass: HomeAssistant,
+    aioclient_mock: AiohttpClientMocker,
+    smarthome: HyperNoesisSmartHome,
+) -> None:
+    """A sync Home Assistant planned before the unlink never goes out."""
+    await link(smarthome, alexa=False, google=True)
+    await sync(smarthome)
+    # Home Assistant asks Google to sync 15 seconds after a change.
+    smarthome.google.async_schedule_google_sync_all()
+
+    await link(smarthome, alexa=False, google=False)
+    await wait(hass, 16)
+
+    assert sent(aioclient_mock, SYNC_URL) == []
+
+
 @pytest.mark.parametrize(
     "body", [SKILL_DISABLED, {"payload": {"code": "SKILL_DISABLED_EXCEPTION"}}]
 )
