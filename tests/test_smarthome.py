@@ -28,9 +28,14 @@ from custom_components.hypernoesis.smarthome import (
     async_may_expose,
     google_store_key,
 )
-from homeassistant.components.homeassistant.exposed_entities import async_expose_entity
+from homeassistant.components.homeassistant.const import DATA_EXPOSED_ENTITIES
+from homeassistant.components.homeassistant.exposed_entities import (
+    async_expose_entity,
+    async_get_entity_settings,
+)
 from homeassistant.const import CONF_LLM_HASS_API
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 
 from .conftest import API_URL, BASE_URL, ME, VOICES, calls
@@ -363,6 +368,45 @@ async def test_devices_outside_the_rules_are_refused(
     }
     assert devices[KITCHEN_LIGHT]["online"] is True
     assert "isLocked" not in str(query)
+
+
+async def test_ids_in_another_case_are_refused(
+    hass: HomeAssistant, home: Home, smarthome: HyperNoesisSmartHome
+) -> None:
+    """An id in another case reaches nothing and leaves no exposure setting."""
+    # Onboarding exposes new devices to Assist, and an unknown id looks new.
+    hass.data[DATA_EXPOSED_ENTITIES].async_set_expose_new_entities("conversation", True)
+    hidden, shown = "light.Bedroom_light", "light.Kitchen_Light"
+    assert hass.states.get(hidden) is not None
+    assert hass.states.get(shown) is not None
+
+    for entity_id in (hidden, shown):
+        response = await alexa(
+            smarthome, alexa_directive("Alexa.PowerController", "TurnOn", entity_id)
+        )
+        assert response["event"]["header"]["name"] == "ErrorResponse"
+        assert response["event"]["payload"]["type"] == "NO_SUCH_ENDPOINT"
+    result = await google(smarthome, google_execute(hidden, shown))
+    assert result["payload"]["commands"] == [
+        {"ids": [hidden, shown], "status": "ERROR", "errorCode": "deviceNotFound"}
+    ]
+    query = await google(
+        smarthome,
+        google_request(
+            "action.devices.QUERY", {"devices": [{"id": hidden}, {"id": shown}]}
+        ),
+    )
+    assert query["payload"]["devices"] == {
+        entity_id: {"online": False, "status": "ERROR", "errorCode": "deviceNotFound"}
+        for entity_id in (hidden, shown)
+    }
+    await hass.async_block_till_done()
+
+    assert home.calls() == []
+    for entity_id in (hidden, shown):
+        assert not async_may_expose(hass, entity_id)
+        with pytest.raises(HomeAssistantError):
+            async_get_entity_settings(hass, entity_id)
 
 
 @pytest.mark.parametrize(

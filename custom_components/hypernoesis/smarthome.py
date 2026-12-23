@@ -134,7 +134,13 @@ def async_may_expose(hass: HomeAssistant, entity_id: str) -> bool:
     The devices a voice call from /voice may reach, and never a lock, an alarm,
     or a garage door, gate or door, whatever the rules of /voice allow.
     """
-    if (state := hass.states.get(entity_id)) is None or state.domain in NEVER_DOMAINS:
+    if (
+        (state := hass.states.get(entity_id)) is None
+        # The state machine finds an id in any case, but the exposure settings
+        # do not: they would take it for a new device and save it as one.
+        or state.entity_id != entity_id
+        or state.domain in NEVER_DOMAINS
+    ):
         return False
     entity_entry = er.async_get(hass).async_get(entity_id)
     if state.domain == COVER_DOMAIN and (
