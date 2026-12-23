@@ -662,6 +662,42 @@ async def test_unlinking_stops_the_reports(
     assert len(sent(aioclient_mock, REPORT_URL)) == before
 
 
+async def test_forbidden_and_hidden_devices_are_never_reported(
+    hass: HomeAssistant,
+    aioclient_mock: AiohttpClientMocker,
+    smarthome: HyperNoesisSmartHome,
+) -> None:
+    """A lock, a garage door or a hidden light reach no report, whatever /voice allows."""
+    forbidden = ((FRONT_LOCK, "unlocked"), (GARAGE_DOOR, "open"), (BEDROOM_LIGHT, "on"))
+    with patch(
+        "custom_components.hypernoesis.smarthome.async_is_allowed", return_value=True
+    ):
+        await link(smarthome, alexa=True, google=True)
+        await discover(smarthome)
+        await sync(smarthome)
+        await wait(hass, 61)
+        [first] = sent(aioclient_mock, REPORT_URL)
+        # The kitchen light changes last, to show that the reports work.
+        for entity_id, new_state in (*forbidden, (KITCHEN_LIGHT, "on")):
+            old_state = hass.states.get(entity_id)
+            assert old_state is not None
+            hass.states.async_set(entity_id, new_state, old_state.attributes)
+            await hass.async_block_till_done()
+        await wait(hass, 2)
+
+    first_states = first["payload"]["devices"]["states"]
+    assert KITCHEN_LIGHT in first_states
+    change_reports = sent(aioclient_mock, EVENTS_URL)
+    assert [report["event"]["endpoint"]["endpointId"] for report in change_reports] == [
+        "light#kitchen_light"
+    ]
+    [state_report] = sent(aioclient_mock, REPORT_URL)[1:]
+    assert list(state_report["payload"]["devices"]["states"]) == [KITCHEN_LIGHT]
+    for entity_id, _ in forbidden:
+        assert entity_id not in first_states
+        assert entity_id.split(".")[1] not in str(change_reports)
+
+
 @pytest.mark.parametrize(
     "body", [SKILL_DISABLED, {"payload": {"code": "SKILL_DISABLED_EXCEPTION"}}]
 )
