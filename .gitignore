@@ -6,3 +6,4 @@ __pycache__/
 .coverage
 htmlcov/
 lambda/forwarder/*.zip
+lambda/forwarder/environment.json

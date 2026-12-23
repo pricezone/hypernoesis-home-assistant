@@ -11,7 +11,7 @@ logs no directive, token or answer.
 
 | Variable | Value |
 | --- | --- |
-| `HYPERNOESIS_URL` | `https://www.hypernoesis.ai` |
+| `HYPERNOESIS_URL` | `https://www.hypernoesis.ai`; the secret goes to an `https` address only |
 | `HYPERNOESIS_FORWARDER_SECRET` | the forwarder secret HyperNoesis expects |
 
 Every request carries two headers besides the directive:
@@ -22,12 +22,19 @@ Every request carries two headers besides the directive:
   gateway for the person: `eu-west-1` → `api.eu.amazonalexa.com`,
   `us-west-2` → `api.fe.amazonalexa.com`, otherwise `api.amazonalexa.com`.
 
-It waits 7 seconds for HyperNoesis, within the 8 seconds Alexa waits. An answer
-that holds an Alexa event is returned whatever its HTTP status, since
-HyperNoesis answers its own errors as `ErrorResponse` events. Anything else (no
-connection, a timeout, an answer without an event, missing settings) becomes an
-`ErrorResponse` of type `INTERNAL_ERROR` with the directive's `messageId`,
-`correlationToken` and `endpointId`.
+It waits 7 seconds for HyperNoesis, which gives the home 6, within the 8
+seconds Alexa waits. An answer that holds an Alexa event is returned whatever
+its HTTP status, since HyperNoesis answers its own errors as `ErrorResponse`
+events. Otherwise the function answers an `ErrorResponse` with the directive's
+`messageId`, `correlationToken` and `endpointId`:
+
+- `BRIDGE_UNREACHABLE` when HyperNoesis cannot be reached or does not answer
+  in time;
+- `INTERNAL_ERROR` for an answer without an event, or missing settings
+  (`HYPERNOESIS_URL` not `https`, no secret), which send nothing.
+
+A failed `AcceptGrant` gets its own error instead: namespace
+`Alexa.Authorization`, type `ACCEPT_GRANT_FAILED`.
 
 ## Test
 
@@ -51,8 +58,22 @@ aws iam attach-role-policy --role-name hypernoesis-alexa-forwarder \
   --policy-arn arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
 ```
 
-Then, from this folder, in each region (`SKILL_ID` is the skill's id,
-`amzn1.ask.skill.…`; `ACCOUNT_ID` is the AWS account):
+Never put the secret on a command line, where the shell history and the
+process list keep it. Write the variables to a file only you can read, in this
+folder, with an editor (`umask 077` first, so the file is created `0600`):
+
+```json
+{
+  "Variables": {
+    "HYPERNOESIS_URL": "https://www.hypernoesis.ai",
+    "HYPERNOESIS_FORWARDER_SECRET": "the secret"
+  }
+}
+```
+
+Save it as `environment.json` (git ignores it). Then, from this folder, in each
+region (`SKILL_ID` is the skill's id, `amzn1.ask.skill.…`; `ACCOUNT_ID` is the
+AWS account):
 
 ```sh
 zip forwarder.zip index.mjs
@@ -63,7 +84,7 @@ for region in us-east-1 eu-west-1 us-west-2; do
     --handler index.handler --zip-file fileb://forwarder.zip \
     --role "arn:aws:iam::$ACCOUNT_ID:role/hypernoesis-alexa-forwarder" \
     --timeout 8 --memory-size 128 \
-    --environment "Variables={HYPERNOESIS_URL=https://www.hypernoesis.ai,HYPERNOESIS_FORWARDER_SECRET=$HYPERNOESIS_FORWARDER_SECRET}"
+    --environment file://environment.json
   aws lambda add-permission --region "$region" \
     --function-name hypernoesis-alexa-forwarder \
     --statement-id alexa-smart-home \
@@ -71,10 +92,14 @@ for region in us-east-1 eu-west-1 us-west-2; do
     --principal alexa-connectedhome.amazon.com \
     --event-source-token "$SKILL_ID"
 done
+rm environment.json
 ```
 
-Set `HYPERNOESIS_FORWARDER_SECRET` in your shell first; never commit it. To
-ship a new version, zip again and run
+Never commit the secret. To ship a new version, zip again and run
 `aws lambda update-function-code --region "$region" --function-name hypernoesis-alexa-forwarder --zip-file fileb://forwarder.zip`
-in each region. To replace the secret, run
-`aws lambda update-function-configuration` with the new `--environment`.
+in each region.
+
+To replace the secret, write `environment.json` again as above and run
+`aws lambda update-function-configuration --region "$region" --function-name hypernoesis-alexa-forwarder --environment file://environment.json`
+in each region. `--environment` replaces all of the function's variables, so
+the file must hold `HYPERNOESIS_URL` too, not only the new secret.

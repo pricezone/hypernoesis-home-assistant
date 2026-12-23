@@ -44,24 +44,31 @@ function answering(status, body) {
   return { requests, fetchImpl };
 }
 
-function assertInternalError(answer) {
-  assert.deepEqual(answer, {
-    event: {
-      header: {
-        namespace: "Alexa",
-        name: "ErrorResponse",
-        messageId: "message-1",
-        payloadVersion: "3",
-        correlationToken: "correlation-1",
-      },
-      endpoint: { endpointId: "light#kitchen" },
-      payload: {
-        type: "INTERNAL_ERROR",
-        message: "HyperNoesis could not be reached.",
+function assertError(answer, type) {
+  const { message, ...payload } = answer.event.payload;
+  assert.equal(typeof message, "string");
+  assert.ok(message.length > 0);
+  assert.deepEqual(
+    { event: { ...answer.event, payload } },
+    {
+      event: {
+        header: {
+          namespace: "Alexa",
+          name: "ErrorResponse",
+          messageId: "message-1",
+          payloadVersion: "3",
+          correlationToken: "correlation-1",
+        },
+        endpoint: { endpointId: "light#kitchen" },
+        payload: { type },
       },
     },
-  });
+  );
 }
+
+const unreachable = async () => {
+  throw new TypeError("fetch failed");
+};
 
 test("passes the directive on and returns the answer", async () => {
   const { requests, fetchImpl } = answering(200, ANSWER);
@@ -92,21 +99,35 @@ test("returns an error event of HyperNoesis whatever its status", async () => {
   assert.deepEqual(await forward(DIRECTIVE, { env: ENV, fetchImpl }), refusal);
 });
 
-test("answers INTERNAL_ERROR when HyperNoesis cannot be reached", async () => {
-  const fetchImpl = async () => {
-    throw new TypeError("fetch failed");
-  };
-
-  assertInternalError(await forward(DIRECTIVE, { env: ENV, fetchImpl }));
+test("answers BRIDGE_UNREACHABLE when HyperNoesis cannot be reached", async () => {
+  assertError(
+    await forward(DIRECTIVE, { env: ENV, fetchImpl: unreachable }),
+    "BRIDGE_UNREACHABLE",
+  );
 });
 
-test("answers INTERNAL_ERROR after the timeout", async () => {
-  assert.ok(TIMEOUT_MS < 8000);
-  const fetchImpl = async () => {
+test("answers BRIDGE_UNREACHABLE after the timeout", async () => {
+  // HyperNoesis gives the home 6 seconds; Alexa waits 8.
+  assert.ok(TIMEOUT_MS > 6000 && TIMEOUT_MS < 8000);
+  const timedOut = async () => {
     throw new DOMException("The operation was aborted.", "TimeoutError");
   };
+  assertError(
+    await forward(DIRECTIVE, { env: ENV, fetchImpl: timedOut }),
+    "BRIDGE_UNREACHABLE",
+  );
 
-  assertInternalError(await forward(DIRECTIVE, { env: ENV, fetchImpl }));
+  // Also when the time runs out while the answer is read.
+  const slowBody = async () => ({
+    status: 200,
+    json: async () => {
+      throw new DOMException("The operation was aborted.", "TimeoutError");
+    },
+  });
+  assertError(
+    await forward(DIRECTIVE, { env: ENV, fetchImpl: slowBody }),
+    "BRIDGE_UNREACHABLE",
+  );
 });
 
 test("answers INTERNAL_ERROR for an answer that is not an event", async () => {
@@ -115,28 +136,40 @@ test("answers INTERNAL_ERROR for an answer that is not an event", async () => {
     [200, null],
   ]) {
     const { fetchImpl } = answering(status, body);
-    assertInternalError(await forward(DIRECTIVE, { env: ENV, fetchImpl }));
+    assertError(await forward(DIRECTIVE, { env: ENV, fetchImpl }), "INTERNAL_ERROR");
   }
   const notJson = async () => new Response("<html>", { status: 502 });
-  assertInternalError(await forward(DIRECTIVE, { env: ENV, fetchImpl: notJson }));
+  assertError(
+    await forward(DIRECTIVE, { env: ENV, fetchImpl: notJson }),
+    "INTERNAL_ERROR",
+  );
 });
 
 test("answers INTERNAL_ERROR without its settings", async () => {
   const { requests, fetchImpl } = answering(200, ANSWER);
 
-  assertInternalError(
-    await forward(DIRECTIVE, {
-      env: { HYPERNOESIS_URL: ENV.HYPERNOESIS_URL },
-      fetchImpl,
-    }),
-  );
+  for (const env of [
+    { HYPERNOESIS_URL: ENV.HYPERNOESIS_URL },
+    { HYPERNOESIS_FORWARDER_SECRET: ENV.HYPERNOESIS_FORWARDER_SECRET },
+  ]) {
+    assertError(await forward(DIRECTIVE, { env, fetchImpl }), "INTERNAL_ERROR");
+  }
+  assert.equal(requests.length, 0);
+});
+
+test("never sends the secret to an address that is not https", async () => {
+  const { requests, fetchImpl } = answering(200, ANSWER);
+
+  for (const url of ["http://hypernoesis.test", "hypernoesis.test", "ftp://x.test"]) {
+    assertError(
+      await forward(DIRECTIVE, { env: { ...ENV, HYPERNOESIS_URL: url }, fetchImpl }),
+      "INTERNAL_ERROR",
+    );
+  }
   assert.equal(requests.length, 0);
 });
 
 test("an error for a directive without an endpoint", async () => {
-  const fetchImpl = async () => {
-    throw new TypeError("fetch failed");
-  };
   const discovery = {
     directive: {
       header: { namespace: "Alexa.Discovery", name: "Discover", messageId: "m-4" },
@@ -144,10 +177,52 @@ test("an error for a directive without an endpoint", async () => {
     },
   };
 
-  const answer = await forward(discovery, { env: ENV, fetchImpl });
+  const answer = await forward(discovery, { env: ENV, fetchImpl: unreachable });
 
   assert.equal(answer.event.header.messageId, "m-4");
   assert.equal(answer.event.header.correlationToken, undefined);
   assert.equal(answer.event.endpoint, undefined);
-  assert.equal(answer.event.payload.type, "INTERNAL_ERROR");
+  assert.equal(answer.event.payload.type, "BRIDGE_UNREACHABLE");
+});
+
+test("a failed AcceptGrant answers ACCEPT_GRANT_FAILED", async () => {
+  const acceptGrant = {
+    directive: {
+      header: {
+        namespace: "Alexa.Authorization",
+        name: "AcceptGrant",
+        messageId: "m-5",
+        payloadVersion: "3",
+      },
+      payload: {
+        grant: { type: "OAuth2.AuthorizationCode", code: "code-1" },
+        grantee: { type: "BearerToken", token: "person-token" },
+      },
+    },
+  };
+  const notAnEvent = answering(502, { code: "bad_gateway" }).fetchImpl;
+
+  for (const [env, fetchImpl] of [
+    [ENV, unreachable],
+    [ENV, notAnEvent],
+    [{ ...ENV, HYPERNOESIS_FORWARDER_SECRET: "" }, notAnEvent],
+  ]) {
+    const answer = await forward(acceptGrant, { env, fetchImpl });
+    const { message, ...payload } = answer.event.payload;
+    assert.equal(typeof message, "string");
+    assert.deepEqual(
+      { event: { ...answer.event, payload } },
+      {
+        event: {
+          header: {
+            namespace: "Alexa.Authorization",
+            name: "ErrorResponse",
+            messageId: "m-5",
+            payloadVersion: "3",
+          },
+          payload: { type: "ACCEPT_GRANT_FAILED" },
+        },
+      },
+    );
+  }
 });
