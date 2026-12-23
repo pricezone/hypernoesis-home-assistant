@@ -3,6 +3,23 @@
 All notable changes to this integration are listed here. Versions follow
 [Semantic Versioning](https://semver.org/).
 
+## 0.3.0 - beta
+
+- Alexa and Google Home: a person who links HyperNoesis Home Control in the
+  Alexa app or the Google Home app can list and control the devices of this
+  home, through HyperNoesis and the relay. Home Assistant's own Alexa and
+  Google handlers answer, with configurations of this integration, as Home
+  Assistant Cloud does it. Needs control from /voice.
+- They reach only the devices control from /voice reaches, and never a lock,
+  an alarm, or a garage door, gate or door. A Google QUERY or EXECUTE for any
+  other device is refused before Home Assistant's handler runs.
+- State changes and changes to the exposed devices are reported through
+  HyperNoesis, only for a platform someone who reaches this home has linked.
+  HyperNoesis tells the home through the relay and in `/me`. Amazon's
+  `SKILL_DISABLED_EXCEPTION` stops the Alexa reports until the next directive.
+- `lambda/forwarder/`: the AWS Lambda function that passes Alexa's directives
+  on to HyperNoesis, with how to deploy it in the three Alexa regions.
+
 ## 0.2.2 - beta
 
 - A new Home Control server takes its public address as Home Assistant's
