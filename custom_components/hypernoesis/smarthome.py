@@ -167,7 +167,6 @@ GOOGLE_PAYLOAD_SCHEMAS: Final = {
 # them before the relay; the home never needs them, so they are dropped too.
 ALEXA_TOKEN_KEYS: Final = frozenset({"scope", "grantee"})
 
-
 # The Google agent user of the request being handled: the person who asked.
 _AGENT_USER: ContextVar[str | None] = ContextVar(f"{DOMAIN}_agent_user", default=None)
 
@@ -257,6 +256,7 @@ class HyperNoesisAlexaConfig(alexa_config.AbstractConfig):
         self._refused: str | None = None
         self._unsub_reports: CALLBACK_TYPE | None = None
         self._reports_lock = asyncio.Lock()
+        self._stopped = False
 
     @property
     def linked(self) -> bool:
@@ -270,7 +270,7 @@ class HyperNoesisAlexaConfig(alexa_config.AbstractConfig):
 
         Home Assistant marks the configuration authorized at each directive.
         """
-        return self._linked and self.authorized
+        return self._linked and self.authorized and not self._stopped
 
     @property
     @override
@@ -343,21 +343,34 @@ class HyperNoesisAlexaConfig(alexa_config.AbstractConfig):
         these also stop when Amazon says the skill is disabled.
         """
         async with self._reports_lock:
-            if self._unsub_reports is None:
-                self._unsub_reports = await self._async_listen_states()
+            if self._unsub_reports is not None or not self.should_report_state:
+                return
+            unsub = await self._async_listen_states()
+            # The links, the authorization or the entry may have changed meanwhile.
+            if self.should_report_state:
+                self._unsub_reports = unsub
+            else:
+                unsub()
 
     @override
     async def async_disable_proactive_mode(self) -> None:
         """Stop reporting."""
-        if (unsub := self._unsub_reports) is not None:
-            self._unsub_reports = None
-            unsub()
+        async with self._reports_lock:
+            if (unsub := self._unsub_reports) is not None:
+                self._unsub_reports = None
+                unsub()
+
+    async def async_shutdown(self) -> None:
+        """Stop for good, as the entry unloads: nothing is reported after this."""
+        self._stopped = True
+        await self.async_disable_proactive_mode()
+        self.async_deinitialize()
 
     async def async_send_changes(
         self, to_update: list[str], to_remove: list[str]
     ) -> None:
         """Tell Alexa about devices exposed, changed or no longer exposed."""
-        if not self.is_reporting_states:
+        if self._stopped or not self.is_reporting_states:
             return
         for send, entity_ids in (
             (alexa_state_report.async_send_add_or_update_message, to_update),
@@ -425,11 +438,15 @@ class HyperNoesisAlexaConfig(alexa_config.AbstractConfig):
         self, endpoint_id: str, properties: list[dict[str, Any]]
     ) -> None:
         """Send one ChangeReport, as Home Assistant builds it."""
+        if self._stopped:
+            return
         try:
             token = await self.async_get_access_token()
         except NoTokenAvailable, RequireRelink:
             # The next change tries again; a lost sign-in has started reauth.
             LOGGER.debug("No token for an Alexa report")
+            return
+        if self._stopped:
             return
         message = alexa_state_report.AlexaResponse(
             name="ChangeReport",
@@ -489,6 +506,7 @@ class HyperNoesisGoogleConfig(google_helpers.AbstractConfig):
             hass, STORE_VERSION, google_store_key(entry.entry_id)
         )
         self._agent_users: list[str] = []
+        self._stopped = False
 
     @property
     def linked(self) -> bool:
@@ -541,8 +559,12 @@ class HyperNoesisGoogleConfig(google_helpers.AbstractConfig):
 
     @override
     def should_expose(self, entity_id: str) -> bool:
-        """Return if Google Home may list and control a device."""
-        return async_may_expose(self.hass, entity_id)
+        """Return if Google Home may list and control a device.
+
+        Nothing once stopped: Home Assistant 2026.8 can leave its state
+        listener behind when the entry unloads during the first report.
+        """
+        return not self._stopped and async_may_expose(self.hass, entity_id)
 
     @override
     def should_2fa(self, state: State) -> bool:
@@ -600,7 +622,7 @@ class HyperNoesisGoogleConfig(google_helpers.AbstractConfig):
 
     async def async_set_linked(self, linked: bool) -> None:
         """Start or stop the reports as someone links or unlinks Google Home."""
-        if linked == self._linked:
+        if self._stopped or linked == self._linked:
             return
         self._linked = linked
         if not linked:
@@ -613,10 +635,24 @@ class HyperNoesisGoogleConfig(google_helpers.AbstractConfig):
                 self.hass, self.async_sync_entities_all(), f"{DOMAIN} google sync"
             )
 
+    @callback
+    def async_shutdown(self) -> None:
+        """Stop for good, as the entry unloads: nothing is sent after this."""
+        self._stopped = True
+        self._linked = False
+        # Home Assistant asks Google to sync a while after a change.
+        for unsub in self._google_sync_unsub.values():
+            unsub()
+        self._google_sync_unsub.clear()
+        self.async_disable_report_state()
+        self.async_deinitialize()
+
     async def _async_post(
         self, path: str, body: dict[str, Any], agent_user_id: str
     ) -> HTTPStatus:
         """Send a report; return the status Home Assistant expects."""
+        if self._stopped:
+            return HTTPStatus.SERVICE_UNAVAILABLE
         try:
             status, answer = await self._client.smarthome_report(path, body)
         except HyperNoesisError:
@@ -654,6 +690,7 @@ class HyperNoesisSmartHome:
         self._exposed: set[str] = set()
         self._changed: set[str] = set()
         self._connected_before = False
+        self._stopped = False
         self._unsubscribe: list[CALLBACK_TYPE] = []
         self._sync = Debouncer(
             hass,
@@ -669,30 +706,35 @@ class HyperNoesisSmartHome:
         await self.google.async_initialize()
         self._exposed = self._async_exposed()
         coordinator = self.entry.runtime_data.coordinator
-        self._unsubscribe = [
-            coordinator.async_add_listener(self._async_account_updated),
+        self._unsubscribe.append(
+            coordinator.async_add_listener(self._async_account_updated)
+        )
+        self._unsubscribe.append(
             async_listen_entity_updates(
                 self.hass, conversation.DOMAIN, self._sync.async_schedule_call
-            ),
+            )
+        )
+        self._unsubscribe.append(
             self.hass.bus.async_listen(
                 er.EVENT_ENTITY_REGISTRY_UPDATED, self._async_entity_registry_updated
-            ),
-        ]
+            )
+        )
         if (account := coordinator.data) is not None:
             await self.async_set_links(
                 account.smart_home_alexa, account.smart_home_google
             )
 
     async def async_stop(self) -> None:
-        """Stop reporting and listening."""
+        """Stop reporting and listening, also after a setup that failed."""
+        if self._stopped:
+            return
+        self._stopped = True
         for unsubscribe in self._unsubscribe:
             unsubscribe()
         self._unsubscribe = []
         self._sync.async_shutdown()
-        await self.alexa.async_disable_proactive_mode()
-        self.alexa.async_deinitialize()
-        self.google.async_disable_report_state()
-        self.google.async_deinitialize()
+        await self.alexa.async_shutdown()
+        self.google.async_shutdown()
 
     async def async_handle(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         """Answer a request of the platform."""

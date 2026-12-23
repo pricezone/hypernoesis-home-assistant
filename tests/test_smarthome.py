@@ -1,5 +1,6 @@
 """Tests of Alexa and Google Home through the relay."""
 
+import asyncio
 from collections.abc import Generator
 from dataclasses import replace
 from datetime import timedelta
@@ -36,9 +37,12 @@ from homeassistant.components.homeassistant.exposed_entities import (
     async_expose_entity,
     async_get_entity_settings,
 )
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_LLM_HASS_API
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.significant_change import create_checker
+from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 
 from .conftest import API_URL, BASE_URL, ME, VOICES, calls
@@ -79,11 +83,17 @@ class Answers:
         """Answer that the report was taken."""
         self.status = HTTPStatus.ACCEPTED
         self.body: dict[str, Any] | None = None
+        self.called = asyncio.Event()
+        # Set, the answer waits until it is set.
+        self.hold: asyncio.Event | None = None
 
     async def __call__(
         self, method: str, url: URL, data: Any
     ) -> AiohttpClientMockResponse:
         """Return the current answer."""
+        self.called.set()
+        if self.hold is not None:
+            await self.hold.wait()
         return AiohttpClientMockResponse(
             method, url, status=self.status, json=self.body
         )
@@ -850,6 +860,143 @@ async def test_unload_and_remove(
     await hass.async_block_till_done()
     assert alexa_store_key(setup_integration.entry_id) not in hass_storage
     assert google_store_key(setup_integration.entry_id) not in hass_storage
+
+
+async def test_unload_cancels_what_is_pending(
+    hass: HomeAssistant,
+    aioclient_mock: AiohttpClientMocker,
+    smarthome: HyperNoesisSmartHome,
+    setup_integration: MockConfigEntry,
+) -> None:
+    """After an unload nothing goes out: no Google sync it had planned, no report."""
+    await link(smarthome, alexa=True, google=True)
+    await discover(smarthome)
+    await sync(smarthome)
+    # Home Assistant asks Google to sync 15 seconds after a change.
+    smarthome.google.async_schedule_google_sync_all()
+
+    assert await hass.config_entries.async_unload(setup_integration.entry_id)
+    await wait(hass, 61)
+
+    assert not smarthome.google.linked
+    assert smarthome.google.async_get_agent_users() == ()
+    status = await smarthome.google.async_report_state(
+        {"devices": {"states": {KITCHEN_LIGHT: {"on": True}}}}, PERSON
+    )
+    assert status == HTTPStatus.SERVICE_UNAVAILABLE
+    await smarthome.async_set_links(True, True)
+    await smarthome.alexa.async_enable_proactive_mode()
+    assert not smarthome.alexa.is_reporting_states
+    assert not smarthome.google.is_reporting_state
+    hass.states.async_set(KITCHEN_LIGHT, "on", {"friendly_name": "Kitchen light"})
+    await hass.async_block_till_done()
+    await wait(hass, 61)
+    assert sent(aioclient_mock, SYNC_URL) == []
+    assert sent(aioclient_mock, REPORT_URL) == []
+    assert sent(aioclient_mock, EVENTS_URL) == []
+
+
+async def test_unload_during_the_first_google_report(
+    hass: HomeAssistant,
+    aioclient_mock: AiohttpClientMocker,
+    answers: dict[str, Answers],
+    smarthome: HyperNoesisSmartHome,
+    setup_integration: MockConfigEntry,
+) -> None:
+    """An unload while the first report is on its way leaves nothing reporting.
+
+    Home Assistant 2026.8 starts its state listener after that report even
+    when report state was turned off meanwhile.
+    """
+    await link(smarthome, alexa=False, google=True)
+    await sync(smarthome)
+    answers[REPORT_URL].hold = hold = asyncio.Event()
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=61))
+    async with asyncio.timeout(5):
+        await answers[REPORT_URL].called.wait()
+
+    assert await hass.config_entries.async_unload(setup_integration.entry_id)
+    hold.set()
+    await hass.async_block_till_done()
+    hass.states.async_set(KITCHEN_LIGHT, "on", {"friendly_name": "Kitchen light"})
+    await hass.async_block_till_done()
+    await wait(hass, 2)
+
+    assert len(sent(aioclient_mock, REPORT_URL)) == 1
+
+
+@pytest.mark.parametrize("stop", ["unlink", "unload"])
+async def test_alexa_reports_stay_off_when_stopped_while_starting(
+    hass: HomeAssistant,
+    aioclient_mock: AiohttpClientMocker,
+    smarthome: HyperNoesisSmartHome,
+    stop: str,
+) -> None:
+    """An unlink or an unload while the reports start leaves them off."""
+    await discover(smarthome)
+    started, proceed = asyncio.Event(), asyncio.Event()
+
+    async def slow_create_checker(*args: Any) -> Any:
+        started.set()
+        await proceed.wait()
+        return await create_checker(*args)
+
+    with patch(
+        "custom_components.hypernoesis.smarthome.create_checker",
+        new=slow_create_checker,
+    ):
+        starting = hass.async_create_task(smarthome.alexa.async_set_linked(True))
+        async with asyncio.timeout(5):
+            await started.wait()
+        if stop == "unlink":
+            await smarthome.alexa.async_set_linked(False)
+        else:
+            stopping = hass.async_create_task(smarthome.async_stop())
+            await asyncio.sleep(0)
+        proceed.set()
+        await starting
+        if stop == "unload":
+            await stopping
+
+    assert not smarthome.alexa.is_reporting_states
+    hass.states.async_set(KITCHEN_LIGHT, "on", {"friendly_name": "Kitchen light"})
+    await hass.async_block_till_done()
+    assert sent(aioclient_mock, EVENTS_URL) == []
+
+
+async def test_failed_setup_stops_the_smart_home(
+    hass: HomeAssistant,
+    home: Home,
+    answers: dict[str, Answers],
+    config_entry: MockConfigEntry,
+    mock_api: AiohttpClientMocker,
+) -> None:
+    """A setup that fails after the smart home started stops it again."""
+    assert await async_setup_component(hass, "homeassistant", {})
+    config_entry.add_to_hass(hass)
+    started: list[HyperNoesisSmartHome] = []
+    start = HyperNoesisSmartHome.async_start
+
+    async def async_start(self: HyperNoesisSmartHome) -> None:
+        started.append(self)
+        await start(self)
+
+    with (
+        patch.object(HyperNoesisSmartHome, "async_start", new=async_start),
+        patch(
+            "custom_components.hypernoesis.relay.HyperNoesisRelay.async_start",
+            side_effect=RuntimeError("relay"),
+        ),
+    ):
+        assert not await hass.config_entries.async_setup(config_entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert config_entry.state is ConfigEntryState.SETUP_ERROR
+    [smarthome] = started
+    assert not smarthome.google.should_expose(KITCHEN_LIGHT)
+    await smarthome.async_set_links(True, True)
+    assert not smarthome.google.is_reporting_state
+    assert not smarthome.alexa.is_reporting_states
 
 
 @pytest.mark.parametrize("entry_options", [{CONF_LLM_HASS_API: ["assist"]}])

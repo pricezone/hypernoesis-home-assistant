@@ -191,6 +191,8 @@ async def _async_start_relay(
         hass, entry.entry_id, entry.options.get(CONF_AREA_HOMES, {})
     )
     smarthome = HyperNoesisSmartHome(hass, entry, entry.runtime_data.client)
+    # Also stops it when the setup fails after this point.
+    entry.async_on_unload(smarthome.async_stop)
     await smarthome.async_start()
     entry.runtime_data.smarthome = smarthome
     relay = HyperNoesisRelay(
