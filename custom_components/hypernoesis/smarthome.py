@@ -113,6 +113,56 @@ GOOGLE_SCHEMA: Final = vol.Schema(
     },
     extra=vol.ALLOW_EXTRA,
 )
+# The shape of a Google request that Home Assistant's handler reads without
+# checking; anything else is refused before it runs, so it logs nothing.
+GOOGLE_MESSAGE_SCHEMA: Final = vol.Schema(
+    {
+        vol.Required("requestId"): str,
+        vol.Required("inputs"): vol.All(
+            [
+                vol.Schema(
+                    {vol.Required("intent"): vol.In(GOOGLE_INTENTS)},
+                    extra=vol.ALLOW_EXTRA,
+                )
+            ],
+            vol.Length(min=1, max=1),
+        ),
+    },
+    extra=vol.ALLOW_EXTRA,
+)
+GOOGLE_DEVICES_SCHEMA: Final = [
+    vol.Schema(
+        {vol.Required("id"): vol.All(str, vol.Length(min=1))}, extra=vol.ALLOW_EXTRA
+    )
+]
+GOOGLE_PAYLOAD_SCHEMAS: Final = {
+    GOOGLE_QUERY: vol.Schema(
+        {vol.Required("devices"): GOOGLE_DEVICES_SCHEMA}, extra=vol.ALLOW_EXTRA
+    ),
+    GOOGLE_EXECUTE: vol.Schema(
+        {
+            vol.Required("commands"): [
+                vol.Schema(
+                    {
+                        vol.Required("devices"): GOOGLE_DEVICES_SCHEMA,
+                        vol.Required("execution"): [
+                            vol.Schema(
+                                {
+                                    vol.Required("command"): str,
+                                    vol.Optional("params"): dict,
+                                    vol.Optional("challenge"): dict,
+                                },
+                                extra=vol.ALLOW_EXTRA,
+                            )
+                        ],
+                    },
+                    extra=vol.ALLOW_EXTRA,
+                )
+            ]
+        },
+        extra=vol.ALLOW_EXTRA,
+    ),
+}
 # Bearer tokens of the person in an Alexa directive. HyperNoesis replaces
 # them before the relay; the home never needs them, so they are dropped too.
 ALEXA_TOKEN_KEYS: Final = frozenset({"scope", "grantee"})
@@ -721,25 +771,28 @@ class HyperNoesisSmartHome:
         Home Assistant's QUERY and EXECUTE trust Google to name only synced
         devices; here every other device is refused before they run.
         """
-        inputs = message.get("inputs")
-        if (
-            not isinstance(inputs, list)
-            or len(inputs) != 1
-            or not isinstance(inputs[0], dict)
-            or (intent := inputs[0].get("intent")) not in GOOGLE_INTENTS
-        ):
+        try:
+            message = GOOGLE_MESSAGE_SCHEMA(message)
+            [request_input] = message["inputs"]
+            intent = request_input["intent"]
+            refused: list[str] = []
+            if intent != GOOGLE_SYNC:
+                payload, refused = _without_refused(
+                    self.hass,
+                    intent,
+                    GOOGLE_PAYLOAD_SCHEMAS[intent](request_input.get("payload")),
+                )
+                message = {**message, "inputs": [{**request_input, "payload": payload}]}
+        except vol.Invalid:
+            # Home Assistant's handler would log the whole request as an error.
+            LOGGER.debug("A malformed Google request was refused")
+            request_id = message.get("requestId")
             return {
-                "requestId": message.get("requestId"),
+                "requestId": request_id if isinstance(request_id, str) else None,
                 "payload": {"errorCode": ERR_PROTOCOL_ERROR},
             }
         token = _AGENT_USER.set(agent_user_id)
         try:
-            refused: list[str] = []
-            if intent != GOOGLE_SYNC:
-                payload, refused = _without_refused(
-                    self.hass, intent, inputs[0].get("payload") or {}
-                )
-                message = {**message, "inputs": [{**inputs[0], "payload": payload}]}
             response = await google_smart_home.async_handle_message(
                 self.hass, self.google, agent_user_id, None, message, SOURCE_CLOUD
             )
@@ -832,24 +885,26 @@ def _device_classes(state: State, entity_entry: er.RegistryEntry | None) -> set[
 def _without_refused(
     hass: HomeAssistant, intent: str, payload: dict[str, Any]
 ) -> tuple[dict[str, Any], list[str]]:
-    """Return a QUERY or EXECUTE payload without the devices Google may not reach."""
+    """Return a QUERY or EXECUTE payload without the devices Google may not reach.
+
+    The payload has the shape of GOOGLE_PAYLOAD_SCHEMAS.
+    """
     refused: list[str] = []
 
-    def allowed(devices: list[Any]) -> list[Any]:
+    def allowed(devices: list[dict[str, Any]]) -> list[dict[str, Any]]:
         kept = []
         for device in devices:
-            device_id = device.get("id")
-            if isinstance(device_id, str) and async_may_expose(hass, device_id):
+            if async_may_expose(hass, device_id := device["id"]):
                 kept.append(device)
-            elif str(device_id) not in refused:
-                refused.append(str(device_id))
+            elif device_id not in refused:
+                refused.append(device_id)
         return kept
 
     if intent == GOOGLE_QUERY:
-        return {**payload, "devices": allowed(payload.get("devices", []))}, refused
+        return {**payload, "devices": allowed(payload["devices"])}, refused
     commands = [
-        {**command, "devices": allowed(command.get("devices", []))}
-        for command in payload.get("commands", [])
+        {**command, "devices": allowed(command["devices"])}
+        for command in payload["commands"]
     ]
     return {**payload, "commands": commands}, refused
 

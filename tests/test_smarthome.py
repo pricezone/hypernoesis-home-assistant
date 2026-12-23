@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import timedelta
 from http import HTTPStatus
 import json
+import logging
 from typing import Any
 from unittest.mock import patch
 
@@ -453,6 +454,68 @@ async def test_alexa_tokens_stay_out(
     assert answers[1]["event"]["payload"]["type"] == "NO_SUCH_ENDPOINT"
     assert answers[2]["event"]["payload"]["endpoints"]
     assert answers[3]["event"]["header"]["name"] == "AcceptGrant.Response"
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        # Home Assistant's EXECUTE needs an execution for each command.
+        google_request(
+            "action.devices.EXECUTE",
+            {"commands": [{"devices": [{"id": KITCHEN_LIGHT}]}]},
+        ),
+        google_request(
+            "action.devices.EXECUTE",
+            {
+                "commands": [
+                    {
+                        "devices": [{"id": KITCHEN_LIGHT}],
+                        "execution": [{"params": {"on": True}}],
+                    }
+                ]
+            },
+        ),
+        google_request("action.devices.EXECUTE", {"commands": {"devices": []}}),
+        google_request("action.devices.EXECUTE"),
+        google_request("action.devices.QUERY", {"devices": [KITCHEN_LIGHT]}),
+        google_request("action.devices.QUERY", {"devices": [{"id": 7}]}),
+        google_request("action.devices.QUERY", {}),
+        {"inputs": [{"intent": "action.devices.SYNC"}]},
+        {
+            "requestId": "request-1",
+            "inputs": [
+                {"intent": "action.devices.SYNC"},
+                {"intent": "action.devices.SYNC"},
+            ],
+        },
+    ],
+)
+async def test_malformed_google_requests_are_refused_quietly(
+    hass: HomeAssistant,
+    home: Home,
+    smarthome: HyperNoesisSmartHome,
+    caplog: pytest.LogCaptureFixture,
+    message: dict[str, Any],
+) -> None:
+    """Home Assistant's handler never gets them, so it logs nothing of them."""
+    caplog.set_level(logging.DEBUG)
+
+    response = await google(smarthome, message)
+    await hass.async_block_till_done()
+
+    assert response == {
+        "requestId": message.get("requestId"),
+        "payload": {"errorCode": "protocolError"},
+    }
+    assert home.calls() == []
+    assert [
+        record
+        for record in caplog.records
+        if record.levelno > logging.DEBUG
+        and record.name.startswith(
+            ("homeassistant.components.google_assistant", "custom_components")
+        )
+    ] == []
 
 
 @pytest.mark.parametrize(
