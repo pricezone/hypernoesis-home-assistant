@@ -10,15 +10,20 @@ All notable changes to this integration are listed here. Versions follow
   home, through HyperNoesis and the relay. Home Assistant's own Alexa and
   Google handlers answer, with configurations of this integration, as Home
   Assistant Cloud does it. Needs control from /voice.
-- They reach only the devices control from /voice reaches, and never a lock,
-  an alarm, or a garage door, gate or door. A Google QUERY or EXECUTE for any
-  other device is refused before Home Assistant's handler runs.
+- They reach only the devices control from /voice reaches, by their exact id,
+  and never a lock, an alarm, or a garage door, gate or door. A Google QUERY
+  or EXECUTE for any other device is refused before Home Assistant's handler
+  runs, and so is a malformed one. The person's Alexa tokens never reach Home
+  Assistant's handler.
 - State changes and changes to the exposed devices are reported through
   HyperNoesis, only for a platform someone who reaches this home has linked.
   HyperNoesis tells the home through the relay and in `/me`. Amazon's
   `SKILL_DISABLED_EXCEPTION` stops the Alexa reports until the next directive.
+- Nothing is reported after the entry unloads, also when it unloads during
+  Home Assistant's first Google report or after a setup that failed.
 - `lambda/forwarder/`: the AWS Lambda function that passes Alexa's directives
-  on to HyperNoesis, with how to deploy it in the three Alexa regions.
+  on to HyperNoesis, with how to deploy it in the three Alexa regions. It
+  sends its secret to an https address only.
 
 ## 0.2.2 - beta
 

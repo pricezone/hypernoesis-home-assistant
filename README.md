@@ -179,8 +179,9 @@ Alexa and Google Home reach exactly the devices listed in
 [What can be reached](#what-can-be-reached), and never a lock, an alarm, or a
 garage door, gate or door. Home Assistant answers them with its own Alexa and
 Google handlers, as Home Assistant Cloud does, so the devices look the same as
-with Home Assistant Cloud. A Google request that names any other device is
-refused for that device before anything runs.
+with Home Assistant Cloud. A request that names any other device, or a
+device by its id in other letter case, is refused for that device before
+anything runs.
 
 State changes of those devices, and changes to which devices are exposed, go
 to HyperNoesis, which passes them on to Amazon and Google. Home Assistant sends
@@ -205,6 +206,8 @@ them:
 - for Alexa and Google Home: each of their requests (for example the list of
   devices, or "turn on the Kitchen light") and Home Assistant's answer, which
   includes the names, rooms and states of the devices that can be reached.
+  Your Amazon or Google sign-in is not among them: HyperNoesis removes it
+  first, and Home Assistant drops any left.
 
 State changes for Alexa and Google Home do not pass through the relay. Home
 Assistant sends them to `www.hypernoesis.ai` with the connection to your
