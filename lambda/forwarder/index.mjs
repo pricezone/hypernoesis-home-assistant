@@ -47,6 +47,9 @@ export async function forward(
         "x-hypernoesis-aws-region": env.AWS_REGION ?? "",
       },
       body: JSON.stringify(event),
+      // A redirect would send the secret and the directive on, perhaps to
+      // http: it fails instead, as HyperNoesis never answers with one.
+      redirect: "error",
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
     answer = await response.json();

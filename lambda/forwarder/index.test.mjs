@@ -1,5 +1,6 @@
 // Tests of the forwarder: node --test lambda/forwarder/index.test.mjs
 import assert from "node:assert/strict";
+import http from "node:http";
 import { test } from "node:test";
 
 import { PATH, TIMEOUT_MS, forward } from "./index.mjs";
@@ -85,6 +86,7 @@ test("passes the directive on and returns the answer", async () => {
   assert.equal(init.headers["content-type"], "application/json");
   assert.deepEqual(JSON.parse(init.body), DIRECTIVE);
   assert.ok(init.signal instanceof AbortSignal);
+  assert.equal(init.redirect, "error");
 });
 
 test("returns an error event of HyperNoesis whatever its status", async () => {
@@ -226,3 +228,45 @@ test("a failed AcceptGrant answers ACCEPT_GRANT_FAILED", async () => {
     );
   }
 });
+
+test("never follows a redirect, so nothing goes out in plain text", async () => {
+  const reached = [];
+  const plain = http.createServer((request, response) => {
+    reached.push(request.headers["x-hypernoesis-forwarder"] ?? null);
+    response.setHeader("content-type", "application/json");
+    response.end(JSON.stringify(ANSWER));
+  });
+  let status = 307;
+  const redirecting = http.createServer((request, response) => {
+    response.statusCode = status;
+    response.setHeader("location", `http://127.0.0.1:${plain.address().port}/x`);
+    response.end();
+  });
+  await listen(plain);
+  await listen(redirecting);
+  const inits = [];
+  // The https address passes the check; the request goes to the local server.
+  const fetchImpl = (url, init) => {
+    inits.push(init);
+    return fetch(`http://127.0.0.1:${redirecting.address().port}${PATH}`, init);
+  };
+  try {
+    for (status of [301, 302, 303, 307, 308]) {
+      assertError(
+        await forward(DIRECTIVE, { env: ENV, fetchImpl }),
+        "BRIDGE_UNREACHABLE",
+      );
+    }
+  } finally {
+    for (const server of [plain, redirecting]) {
+      server.closeAllConnections();
+      server.close();
+    }
+  }
+  assert.deepEqual(reached, []);
+  assert.equal(inits.length, 5);
+});
+
+function listen(server) {
+  return new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+}

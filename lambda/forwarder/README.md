@@ -28,8 +28,9 @@ its HTTP status, since HyperNoesis answers its own errors as `ErrorResponse`
 events. Otherwise the function answers an `ErrorResponse` with the directive's
 `messageId`, `correlationToken` and `endpointId`:
 
-- `BRIDGE_UNREACHABLE` when HyperNoesis cannot be reached or does not answer
-  in time;
+- `BRIDGE_UNREACHABLE` when HyperNoesis cannot be reached, does not answer in
+  time, or answers with a redirect: a redirect is never followed, so the
+  secret and the directive never go to another address;
 - `INTERNAL_ERROR` for an answer without an event, or missing settings
   (`HYPERNOESIS_URL` not `https`, no secret), which send nothing.
 
