@@ -5,3 +5,5 @@ __pycache__/
 .ruff_cache/
 .coverage
 htmlcov/
+lambda/forwarder/*.zip
+lambda/forwarder/environment.json

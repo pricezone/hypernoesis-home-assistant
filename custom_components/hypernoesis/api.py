@@ -23,6 +23,8 @@ from .const import API_PATH, DOMAIN, ISSUE_NO_CREDITS, LOGGER, WEBSITE_URL
 
 REQUEST_TIMEOUT = ClientTimeout(total=20)
 STT_TIMEOUT = ClientTimeout(total=60, connect=15)
+# Within the ten seconds Home Assistant gives its own Alexa reports.
+SMARTHOME_TIMEOUT = ClientTimeout(total=10)
 # Streams have no total limit, only a limit on the wait for the next bytes.
 STREAM_TIMEOUT = ClientTimeout(total=None, connect=15, sock_read=60)
 
@@ -77,6 +79,9 @@ class Account:
     # The account's Home Control instance, and whether its backups are on.
     home_control_instance: str | None = None
     home_control_backups: bool = False
+    # Whether someone who reaches this home linked Alexa or Google Home.
+    smart_home_alexa: bool = False
+    smart_home_google: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +105,13 @@ def _home_control(value: Any) -> tuple[str | None, bool]:
     if not isinstance(value, dict) or not isinstance(value.get("instanceId"), str):
         return None, False
     return value["instanceId"], value.get("backups") is True
+
+
+def _smart_home(value: Any) -> tuple[bool, bool]:
+    """Return whether /me says Alexa and Google Home are linked; missing is no."""
+    if not isinstance(value, dict):
+        return False, False
+    return value.get("alexa") is True, value.get("google") is True
 
 
 def _url(data: dict[str, Any], key: str) -> str:
@@ -197,6 +209,7 @@ class HyperNoesisClient:
         """Return the account, its credits and its use today."""
         data = await self._json("GET", "/me")
         home_control, backups = _home_control(data.get("homeControl"))
+        alexa, google = _smart_home(data.get("smartHome"))
         try:
             user = data["user"]
             account = Account(
@@ -207,6 +220,8 @@ class HyperNoesisClient:
                 used_today=float(data.get("usedToday") or 0),
                 home_control_instance=home_control,
                 home_control_backups=backups,
+                smart_home_alexa=alexa,
+                smart_home_google=google,
             )
         except (KeyError, TypeError, ValueError) as err:
             raise HyperNoesisError("invalid_response") from err
@@ -215,6 +230,32 @@ class HyperNoesisClient:
         else:
             self._async_create_no_credits_issue()
         return account
+
+    def url(self, path: str) -> str:
+        """Return the address of a path of the assist API."""
+        return f"{self._api_url}{path}"
+
+    async def smarthome_report(
+        self, path: str, body: dict[str, Any]
+    ) -> tuple[int, dict[str, Any] | None]:
+        """Send a report for Alexa or Google Home; return the status and answer.
+
+        The caller reads the answer: Amazon's own error codes come inside it.
+        """
+        response = await self._request(
+            "POST",
+            path,
+            client_timeout=SMARTHOME_TIMEOUT,
+            json_body=body,
+            check_status=False,
+        )
+        try:
+            data = await response.json(content_type=None)
+        except ClientError, TimeoutError, ValueError:
+            data = None
+        finally:
+            response.release()
+        return response.status, data if isinstance(data, dict) else None
 
     async def backups(self) -> list[StoredBackup]:
         """Return the backups HyperNoesis keeps for this account."""
@@ -367,8 +408,12 @@ class HyperNoesisClient:
         client_timeout: ClientTimeout,
         json_body: Any = None,
         form: Callable[[], FormData] | None = None,
+        check_status: bool = True,
     ) -> ClientResponse:
-        """Make a request, return the response or raise a typed error."""
+        """Make a request, return the response or raise a typed error.
+
+        Without check_status, a response with an error status is returned too.
+        """
         token = await self._token(None)
         response = await self._send(
             method,
@@ -392,7 +437,7 @@ class HyperNoesisClient:
                 form=form,
             )
 
-        if response.status >= 400:
+        if response.status >= 400 and check_status:
             code: str | None = None
             try:
                 data = await response.json(content_type=None)

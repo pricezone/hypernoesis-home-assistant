@@ -66,10 +66,17 @@ from .const import (
 from .home_rpc import PLATFORM_METHODS, PlatformRequestError, async_handle_platform
 from .oauth import LOCAL_HOSTS
 from .remote import RemoteControlAPI, RemoteToolError
+from .smarthome import (
+    CODE_ERROR as CODE_SMARTHOME_ERROR,
+    CODE_UNSUPPORTED as CODE_SMARTHOME_UNSUPPORTED,
+    SMARTHOME_METHODS,
+    SmartHomeRequestError,
+)
 from .text import truncate_utf16
 
 if TYPE_CHECKING:
     from . import HyperNoesisConfigEntry
+    from .smarthome import HyperNoesisSmartHome
 
 PROTOCOL: Final = 1
 USER_AGENT: Final = "HyperNoesis Voice for Home Assistant"
@@ -113,6 +120,9 @@ MAX_VERSION_CHARS: Final = 40
 MAX_ID_CHARS: Final = 64
 MAX_ERROR_MESSAGE_CHARS: Final = 500
 MAX_RESULT_BYTES: Final = 512 * 1024
+# An Alexa discovery or a Google SYNC of a large home; the rest of the
+# response message fits in what is left of the relay's limit.
+MAX_SMARTHOME_RESULT_BYTES: Final = 960 * 1024
 # Room for the other fields of a hello.
 MESSAGE_MARGIN_BYTES: Final = 4 * 1024
 
@@ -187,8 +197,12 @@ class HyperNoesisRelay:
         *,
         url: str,
         token_expires_at: Callable[[], float | None],
+        smarthome: HyperNoesisSmartHome | None = None,
     ) -> None:
-        """Initialize the connection; it starts with async_start."""
+        """Initialize the connection; it starts with async_start.
+
+        With smarthome, the requests of Alexa and Google Home are answered too.
+        """
         self.hass = hass
         self.entry = entry
         self.url = url
@@ -200,6 +214,7 @@ class HyperNoesisRelay:
         self.attempts = 0
         self._client = client
         self._api = api
+        self._smarthome = smarthome
         self._token_expires_at = token_expires_at
         self._ws: ClientWebSocketResponse | None = None
         self._token: str | None = None
@@ -395,6 +410,8 @@ class HyperNoesisRelay:
         LOGGER.debug("Connected to the relay")
         # Send what changed while waiting for the welcome.
         self._update.async_schedule_call()
+        if self._smarthome is not None:
+            self._smarthome.async_on_relay_connected()
 
         keep_token = self.entry.async_create_background_task(
             self.hass, self._async_keep_token(ws), f"{DOMAIN} relay token"
@@ -544,6 +561,8 @@ class HyperNoesisRelay:
     async def _async_run_request(self, message: dict[str, Any]) -> Any:
         """Run a tool call or a platform request and return its result."""
         method = message.get("method")
+        if isinstance(method, str) and method in SMARTHOME_METHODS:
+            return await self._async_run_smarthome(method, message.get("params"))
         if isinstance(method, str) and method in PLATFORM_METHODS:
             return await self._async_run_platform(method, message.get("params"))
         if method != "tool":
@@ -603,6 +622,25 @@ class HyperNoesisRelay:
             raise RemoteToolError(CODE_INVALID_ARGUMENTS, str(err)) from err
         except PlatformRequestError as err:
             raise RemoteToolError(err.code, str(err)) from err
+
+    async def _async_run_smarthome(self, method: str, params: Any) -> dict[str, Any]:
+        """Answer Alexa or Google Home, passed on by the HyperNoesis platform."""
+        if self._smarthome is None:
+            raise RemoteToolError(
+                CODE_SMARTHOME_UNSUPPORTED, "Alexa and Google Home are off here."
+            )
+        if params is None:
+            params = {}
+        if not isinstance(params, dict):
+            raise RemoteToolError(CODE_SMARTHOME_ERROR, "The request has no params.")
+        try:
+            result = await self._smarthome.async_handle(method, params)
+        except SmartHomeRequestError as err:
+            raise RemoteToolError(err.code, str(err)) from err
+        encoded = json_dumps(result)
+        if len(encoded.encode()) > MAX_SMARTHOME_RESULT_BYTES:
+            raise RemoteToolError(CODE_SMARTHOME_ERROR, "The answer is too large.")
+        return json.loads(encoded)
 
     async def _async_payload(self) -> dict[str, Any]:
         """Return the tools, the prompt and the language of the home."""

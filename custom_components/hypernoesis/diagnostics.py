@@ -39,6 +39,9 @@ async def async_get_config_entry_diagnostics(
                 "enabled": bool(entry.options.get(CONF_REMOTE_CONTROL)),
                 "stopped_by_relay": entry.options.get(CONF_RELAY_STOPPED),
                 "relay": data.relay.async_diagnostics() if data.relay else None,
+                "smart_home": data.smarthome.async_diagnostics()
+                if data.smarthome
+                else None,
             },
         },
         TO_REDACT,

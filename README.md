@@ -168,6 +168,26 @@ switch** helper, and check that the switch itself is no longer exposed.
 Control from /voice has its own rules. It does not use the **Control Home
 Assistant** option.
 
+### Alexa and Google Home
+
+While control from /voice is on, the Alexa app and the Google Home app can
+reach this home too: link **HyperNoesis Home Control** there with your
+HyperNoesis account. People you let control your home through HyperNoesis can
+link it with theirs.
+
+Alexa and Google Home reach exactly the devices listed in
+[What can be reached](#what-can-be-reached), and never a lock, an alarm, or a
+garage door, gate or door. Home Assistant answers them with its own Alexa and
+Google handlers, as Home Assistant Cloud does, so the devices look the same as
+with Home Assistant Cloud. A request that names any other device, or a
+device by its id in other letter case, is refused for that device before
+anything runs.
+
+State changes of those devices, and changes to which devices are exposed, go
+to HyperNoesis, which passes them on to Amazon and Google. Home Assistant sends
+them only for a platform that someone who reaches this home has linked;
+HyperNoesis tells it which.
+
 ### What passes through relay.hypernoesis.eu
 
 Home Assistant connects out to `relay.hypernoesis.eu`; no port is opened in
@@ -182,7 +202,16 @@ them:
   integration;
 - during a call: each command the assistant at /voice asks for (for example
   "turn on the Kitchen light") and its result, including the states of the
-  devices that can be reached when it asks for them.
+  devices that can be reached when it asks for them;
+- for Alexa and Google Home: each of their requests (for example the list of
+  devices, or "turn on the Kitchen light") and Home Assistant's answer, which
+  includes the names, rooms and states of the devices that can be reached.
+  Your Amazon or Google sign-in is not among them: HyperNoesis removes it
+  first, and Home Assistant drops any left.
+
+State changes for Alexa and Google Home do not pass through the relay. Home
+Assistant sends them to `www.hypernoesis.ai` with the connection to your
+account, only while one of them is linked.
 
 Nothing else from your Home Assistant passes through the relay. What you say
 in the call is handled by /voice as described in the
@@ -313,6 +342,10 @@ VIRTUAL_ENV="$PWD/.venv-latest" script/install-test-env latest
 Home Assistant's own pins taking precedence, then the requirements of the
 integrations the tests set up. The root `conftest.py` loads the test plugin
 itself; it explains why.
+
+The Alexa forwarder in `lambda/forwarder/` has its own tests, with Node.js 22:
+`node --test lambda/forwarder/index.test.mjs`. Its README says how to deploy
+it.
 
 CI also runs hassfest and the HACS validation. The HACS check for brand images
 is skipped: the integration is not in
