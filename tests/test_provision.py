@@ -347,6 +347,83 @@ async def test_first_start_takes_the_servers_address(
     assert hass.config.external_url == "https://abc.hypernoesis.app"
 
 
+HERE = "https://instance-1.hypernoesis.app"
+THERE = "https://instance-old.hypernoesis.app"
+
+
+@pytest.mark.parametrize(
+    ("restored", "expected"),
+    [
+        pytest.param(THERE, HERE, id="another server's address"),
+        pytest.param(f"{THERE}/", HERE, id="written with a slash"),
+        pytest.param(HERE, HERE, id="this server's address"),
+        pytest.param(
+            "https://home.example.org", "https://home.example.org", id="the person's"
+        ),
+        pytest.param(
+            "https://hypernoesis.app.example.org",
+            "https://hypernoesis.app.example.org",
+            id="only looks like ours",
+        ),
+        pytest.param(
+            "http://192.168.1.5:8123", "http://192.168.1.5:8123", id="at home"
+        ),
+        pytest.param(None, None, id="none, as with a cloud address"),
+    ],
+)
+async def test_restored_address_of_another_server_is_replaced(
+    hass: HomeAssistant,
+    api: AiohttpClientMocker,
+    provision_path: Path,
+    restored: str | None,
+    expected: str | None,
+) -> None:
+    """A restored backup names the server it was made on; that address is gone.
+
+    The file was applied before the restore, so its address is not set again:
+    the start puts this server's in place of the other's, and leaves an address
+    of the person's own as it is.
+    """
+    write_provision(provision_path, external_url=HERE)
+    await hass.async_add_executor_job(touch, applied_marker(hass, PROVISION_ID))
+    await hass.config.async_update(external_url=restored, internal_url=restored)
+    await start(hass)
+
+    assert hass.config.external_url == expected
+    assert hass.config.internal_url == expected
+
+
+async def test_replaced_address_is_kept_in_the_store(
+    hass: HomeAssistant,
+    api: AiohttpClientMocker,
+    provision_path: Path,
+    hass_storage: dict[str, Any],
+) -> None:
+    """The next start reads this server's address, not the restored one."""
+    write_provision(provision_path, external_url=HERE)
+    await hass.async_add_executor_job(touch, applied_marker(hass, PROVISION_ID))
+    await hass.config.async_update(external_url=THERE)
+    await start(hass)
+
+    assert hass_storage["core.config"]["data"]["external_url"] == HERE
+
+
+@pytest.mark.parametrize("address", ["https://home.example.org", None])
+async def test_address_not_named_after_the_server_replaces_nothing(
+    hass: HomeAssistant,
+    api: AiohttpClientMocker,
+    provision_path: Path,
+    address: str | None,
+) -> None:
+    """Which addresses are HyperNoesis's shows only in this server's own name."""
+    write_provision(provision_path, external_url=address)
+    await hass.async_add_executor_job(touch, applied_marker(hass, PROVISION_ID))
+    await hass.config.async_update(external_url="https://other.example.org")
+    await start(hass)
+
+    assert hass.config.external_url == "https://other.example.org"
+
+
 def test_locale_is_optional(provision_path: Path) -> None:
     """A file without a place still links the server."""
     write_provision(provision_path)

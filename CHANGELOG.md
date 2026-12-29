@@ -3,6 +3,15 @@
 All notable changes to this integration are listed here. Versions follow
 [Semantic Versioning](https://semver.org/).
 
+## 0.3.1 - beta
+
+- A Home Control server restored from another server's backup names its own
+  address again. The backup brought back the address of the server it was made
+  on, which leads nowhere once that server is gone, so services outside that
+  call Home Assistant (webhooks) were given an address nobody answers. Every
+  start puts it right, also on a server restored before this version. An
+  address of the person's own stays as it is.
+
 ## 0.3.0 - beta
 
 - Alexa and Google Home: a person who links HyperNoesis Home Control in the
