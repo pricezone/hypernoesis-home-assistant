@@ -15,6 +15,10 @@ that this file was applied (APPLIED_MARKER), that its restore has started
 (RESTORED_MARKER), and the current sign-in (TOKEN_CARRY_FILE). A refresh
 replaces the refresh token, so the restored one no longer works; on start, a
 newer carried one replaces it.
+
+What names the server itself is put right on every start instead: the entry's
+instance (_mark_home_control) and Home Assistant's own address
+(_async_keep_own_address). A backup of another server brings that server's.
 """
 
 import asyncio
@@ -28,6 +32,7 @@ import time
 from typing import Any, Final
 
 import voluptuous as vol
+from yarl import URL
 
 from homeassistant.components.backup import DATA_MANAGER
 from homeassistant.components.backup.config import ScheduleRecurrence
@@ -243,6 +248,7 @@ async def async_provision(hass: HomeAssistant) -> None:
     provision = await hass.async_add_executor_job(read_provision, PROVISION_PATH)
     if provision is not None:
         _mark_home_control(hass, provision.instance_id)
+        await _async_keep_own_address(hass, provision)
     await async_apply_carried_token(hass)
     if provision is None:
         return
@@ -340,6 +346,56 @@ def _mark_home_control(hass: HomeAssistant, instance_id: str) -> None:
             hass.config_entries.async_update_entry(
                 entry, data={**entry.data, CONF_HOME_CONTROL: instance_id}
             )
+
+
+async def _async_keep_own_address(hass: HomeAssistant, provision: Provision) -> None:
+    """Put this server's address in place of another HyperNoesis server's.
+
+    A backup made on another server brings back that server's address, which
+    leads nowhere once the server is gone, and the file's address was set
+    before the restore ran. The start after the restore sets it again, and so
+    does every other start: a server restored earlier is put right too. Any
+    other address, or none (the person uses a cloud address), is the person's
+    choice and stays.
+    """
+    own = (provision.locale or {}).get("externalUrl")
+    if own is None:
+        return
+    changes = {
+        key: own
+        for key, url in (
+            ("external_url", hass.config.external_url),
+            ("internal_url", hass.config.internal_url),
+        )
+        if url is not None and _is_another_server(url, own, provision.instance_id)
+    }
+    if not changes:
+        return
+    LOGGER.info("The address of another server is replaced with this server's")
+    await hass.config.async_update(**changes)
+
+
+def _is_another_server(url: str, own: str, instance_id: str) -> bool:
+    """Whether a URL names another server HyperNoesis runs.
+
+    HyperNoesis names a server after its instance, in one domain:
+    <instance>.<domain>. An own address of another form tells nothing about
+    the other servers' names.
+    """
+    try:
+        host, own_host = URL(url).host, URL(own).host
+    except ValueError:
+        return False
+    if host is None or own_host is None:
+        return False
+    name, _, domain = own_host.partition(".")
+    other, _, other_domain = host.partition(".")
+    return (
+        name == instance_id.lower()
+        and "." in domain
+        and other_domain == domain
+        and other != name
+    )
 
 
 async def _async_import(
